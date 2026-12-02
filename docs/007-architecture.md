@@ -344,7 +344,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/sessions.ts` | Sessions |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
-| `src/app/compaction-health.ts` | `CompactionHealth`: which Sessions failed their last 3 or more context compactions, for the `models` health entry |
+| `src/app/compaction-health.ts` | `CompactionHealth`: which Sessions failed their last 3 or more context compactions, for the `models` health entry; the id that replaces a main Session whose compactions overflow |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
@@ -547,7 +547,7 @@ The main Session also has DeepSeek Harness's `skill`, `bash`, `read`, `read_imag
 
 New main Sessions use `dsh-superagent-router` (`ROUTER_PRESET`). Shell commands and job waits return after 5 seconds. If the Web UI selects another preset before the first turn, `Sessions` restores this preset, or `WORKER_PRESET` for a worker.
 
-The router preset compacts the main Session at 45 % of the context window and keeps a 20k-token tail, as its state is in the Store; workers keep the compaction defaults.
+The router preset compacts the main Session at 45 % of the context window and keeps a 20k-token tail, as its state is in the Store; workers keep the compaction defaults. When the main Session's last 3 compactions failed with context overflow, `Runtime` stores a new `master-id`, records the replacement (`KV.runtime.rotation`) and restarts, so a new main Session takes over; it does so at most once in 6 hours.
 
 The `noWait` guard in `src/app/sessions.ts` refuses main-Session shell commands that invoke `sleep` at a command position, shell `timeoutMs` above 30 seconds, and `job_output` waits above 5 seconds. Reports and job results arrive automatically, so waiting only delays incoming candidates.
 

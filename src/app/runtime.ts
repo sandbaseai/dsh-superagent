@@ -27,6 +27,7 @@ import { KV } from '../kv.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
+import { ROTATION_COOLDOWN_MS, rotatedMasterId, type CompactionFailureStatus } from './compaction-health.ts'
 import { Effects } from './effects.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
@@ -125,7 +126,8 @@ export class Runtime extends Service implements SourceHost {
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
+        masterOverflowed: status => { this.rotateMaster(status) } })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
@@ -203,6 +205,23 @@ export class Runtime extends Service implements SourceHost {
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }
   private closing(): boolean { return this.closingFlag }
+  /**
+   * Replaces a main Session whose context no longer fits the model with a new one and restarts: the Store keeps the tickets and
+   * decisions candidates are built from, and the old Session stays readable. Not again within `ROTATION_COOLDOWN_MS`.
+   */
+  private rotateMaster(status: CompactionFailureStatus): void {
+    const at = new Date(), last = this.store.get(KV.runtime.rotation)
+    if (last && at.getTime() - Date.parse(last.at) < ROTATION_COOLDOWN_MS) {
+      this.ctx.logger.warn('dsh-superagent: main Session %s cannot compact its context; it was already replaced at %s', this.masterId, last.at)
+      return
+    }
+    const to = rotatedMasterId(this.masterId, at)
+    this.store.set(KV.runtime.rotation, { from: this.masterId, to, at: at.toISOString(), failures: status.failures, since: status.since })
+    this.store.set(KV.runtime.masterId, to)
+    this.ctx.logger.warn('dsh-superagent: main Session %s failed %d compactions with context overflow since %s; restarting with %s',
+      this.masterId, status.failures, status.since, to)
+    this.setup.restart()
+  }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {

@@ -2,6 +2,7 @@
  * Typed key-value store keys and key families grouped by the single component that owns and writes each family.
  * Readers and writers refer to a record by its entry here so each key is spelled once with its value type.
  */
+import type { MasterRotation } from './app/compaction-health.ts'
 import type { PromptVersion } from './app/prompts.ts'
 import type { ScheduleRun } from './app/schedules.ts'
 import type { SettingsVersion } from './app/store.ts'
@@ -30,8 +31,8 @@ export const KV = {
   prompts: { revision: record<number>('prompt-revision'), version: family<PromptVersion, [revision: number]>('prompt-version:'),
     /** The built-in text of a prompt part an override was edited from, by its `base`, which shows what an upgrade changed. */
     builtIn: family<string, [base: string]>('prompt-built-in:') },
-  /** Runtime: the main Session's ID. */
-  runtime: { masterId: record<string>('master-id') },
+  /** Runtime: the main Session's ID, and the latest time Runtime replaced it because its context no longer fit the model. */
+  runtime: { masterId: record<string>('master-id'), rotation: record<MasterRotation>('master-rotation') },
   /** Schedules: the last minute the scheduler went through, and each job's recent runs, newest first. */
   schedules: { tick: record<string>('schedule-tick'), runs: family<ScheduleRun[], [job: string]>('schedule-runs:') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
