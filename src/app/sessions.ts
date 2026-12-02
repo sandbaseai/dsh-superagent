@@ -13,7 +13,7 @@ import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
-import { CompactionHealth } from './compaction-health.ts'
+import { CompactionHealth, type CompactionFailureStatus } from './compaction-health.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
@@ -37,6 +37,8 @@ export interface SessionsHost {
   environment(ticket: Ticket): Variable[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
   tools(agent: Agent, ticket?: Ticket): Tool[]
+  /** Called once when the main Session's last compactions all failed with context overflow, which no restart of it fixes. */
+  masterOverflowed?(status: CompactionFailureStatus): void
 }
 
 /**
@@ -97,6 +99,7 @@ export class Sessions {
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
   private readonly compactionHealth = new CompactionHealth()
+  private masterOverflowReported = false
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
@@ -228,6 +231,11 @@ export class Sessions {
     const compactions = this.compactionHealth.list().map(item => ({ at: item.lastAt,
       text: `${item.sessionId}: its last ${item.failures} context compactions failed (${item.cause}) since ${item.since}` }))
     const problems = [...compactions, ...retries]
+    const overflowed = this.compactionHealth.list().find(item => item.sessionId === this.host.masterId && item.cause === 'context overflow')
+    if (overflowed && !this.masterOverflowReported && !this.host.closing()) {
+      this.masterOverflowReported = true
+      this.host.masterOverflowed?.(overflowed)
+    }
     this.host.health.set(problems.length
       ? { state: 'error', detail: problems.slice(0, 5).map(item => item.text).join('; ') + (problems.length > 5 ? `; ${problems.length - 5} more Sessions` : ''),
         at: problems.map(item => item.at).sort().at(-1)! }

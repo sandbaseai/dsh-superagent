@@ -16,6 +16,7 @@ import { reference, testMachine } from './fixtures/deployment.ts'
 import type { Machine } from '../src/deployment.ts'
 import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
 import { TextCache } from '../src/app/cache.ts'
+import { rotatedMasterId } from '../src/app/compaction-health.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/policy.ts'
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
@@ -379,6 +380,46 @@ it('shows a message that carries JSON, with or without a label, as its label and
   expect(preview(text)).toBe('GitHub PR #7 CI head: abc1234 checks: e2e · completed · failure lint · in_progress statuses:')
   expect(readable('see {this} later')).toBe('see {this} later')
   expect(readable('label: {not json}')).toBe('label: {not json}')
+})
+
+it('replaces a main Session whose compactions keep failing with context overflow and restarts once', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout'] })
+  try {
+    const old = runtime.masterId, { session } = agents.get(old) as unknown as { session: unknown }
+    const overflow = (seq: number, error = 'pi-ai detected context overflow for model "m"') => (runtime as unknown as { ctx: Context }).ctx.emit('session/event', session as never,
+      { type: 'compaction/end', seq, time: Date.now() + seq, data: { compactionId: `c${seq}`, turn: seq, error } } as never)
+    overflow(1); overflow(2, '429 credits used up')
+    vi.runAllTimers()
+    expect(restarts).not.toHaveBeenCalled()
+    overflow(3); overflow(4)
+    vi.runAllTimers()
+    expect(restarts).toHaveBeenCalledTimes(1)
+    const rotation = runtime.store.get(KV.runtime.rotation)!
+    expect(rotation).toMatchObject({ from: old, failures: 3, to: expect.stringMatching(new RegExp(`^${old}-r\\d{12}$`)) })
+    expect(runtime.store.get(KV.runtime.masterId)).toBe(rotation.to)
+    expect(((await api('GET', 'state')).body as { masterRotation: unknown }).masterRotation).toEqual(rotation)
+  } finally { vi.useRealTimers() }
+})
+
+it('keeps a main Session replaced within the cooldown, so a cause a new Session shares does not loop restarts', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout'] })
+  try {
+    const old = runtime.masterId, { session } = agents.get(old) as unknown as { session: unknown }
+    const earlier = { from: 'before', to: old, at: new Date(Date.now() - 3600_000).toISOString(), failures: 3, since: '2026-12-02T00:00:00.000Z' }
+    runtime.store.set(KV.runtime.rotation, earlier)
+    for (let seq = 1; seq <= 3; seq++) (runtime as unknown as { ctx: Context }).ctx.emit('session/event', session as never,
+      { type: 'compaction/end', seq, time: Date.now() + seq, data: { compactionId: `c${seq}`, turn: seq, error: 'context overflow' } } as never)
+    vi.runAllTimers()
+    expect(restarts).not.toHaveBeenCalled()
+    expect(runtime.store.get(KV.runtime.masterId)).toBe(old)
+    expect(runtime.store.get(KV.runtime.rotation)).toEqual(earlier)
+  } finally { vi.useRealTimers() }
+})
+
+it('names a replacement main Session by its base and the UTC minute', () => {
+  const at = new Date('2026-12-02T10:37:59Z')
+  expect(rotatedMasterId('orchestrator-7041a146', at)).toBe('orchestrator-7041a146-r202612021037')
+  expect(rotatedMasterId('orchestrator-7041a146-r20261202', at)).toBe('orchestrator-7041a146-r202612021037')
 })
 
 it('ends a ticket on ready when no PR is bound', async () => {
