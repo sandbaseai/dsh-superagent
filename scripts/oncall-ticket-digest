@@ -15,7 +15,9 @@ replies that assert a cause, or that something is unaffected, without evidence.
 With --brief it posts a short summary of the last --hours (3 by default) instead: how the window's alarms were handled,
 what a person should look at, and which known issues kept firing. It reads the known list and writes nothing. Before it
 posts, each item to look at must name a ticket of the window that has a conclusion, and a second model call checks each
-against that ticket's report; an item either check refuses is left out, and one the review doubts is marked 待确认.
+against that ticket's report; an item either check refuses is left out, and one the review doubts is marked 待确认. When
+most alarms that needed a judgement timed out, it says first that the analysis stalled; when dsh-superagent replaced its main
+Session in the window, it says so too.
 
 Exit 0 posted (or printed with --dry-run), 1 the model, the management API or the post failed, 2 a bad argument.
 """
@@ -616,13 +618,41 @@ def review(attention, ask_model):
     return [{**item, 'doubt': verdicts[index] == 'doubt'} for index, item in enumerate(attention) if verdicts.get(index) in ('keep', 'doubt')]
 
 
-def brief_markdown(answer, counts, hours, now, attention=None):
+# The window's analysis counts as stalled from this many alarms that timed out without a judgement, when they are at least half
+# of the alarms that needed one (all but recoveries).
+STALLED_TIMEOUTS = 3
+
+
+def stalled(counts):
+    """Whether the main Session failed to judge most of the window's alarms, as when its context no longer fits the model."""
+    judged = sum(counts.values()) - counts['recovered']
+    return counts['timeout'] >= STALLED_TIMEOUTS and counts['timeout'] * 2 >= judged
+
+
+def master_rotation(url, since):
+    """The replacement of the main Session that `GET state` reports when it happened since `since`, else None."""
+    try:
+        rotation = management(url, 'state').get('masterRotation')
+    except (RuntimeError, OSError, ValueError) as error:
+        print(f'oncall-ticket-digest: state not read: {error}', file=sys.stderr)
+        return None
+    return rotation if isinstance(rotation, dict) and rotation.get('at') and parse_time(rotation['at']) >= since else None
+
+
+def brief_markdown(answer, counts, hours, now, attention=None, rotation=None):
     stamp = now.astimezone(SHANGHAI)
     start = (stamp - datetime.timedelta(hours=hours)).strftime('%H:%M')
     total = sum(counts.values())
     lines = [f'**告警摘要 {start}–{stamp:%H:%M}**（{total} 条告警：新开工单 {counts["new"]} · 复核 {counts["recheck"]} · '
              f'重复已跳过 {counts["repeat"]} · 恢复 {counts["recovered"]}'
              + (f' · 超时未判断 {counts["timeout"]}' if counts['timeout'] else '') + (f' · 其他 {counts["other"]}' if counts['other'] else '') + '）']
+    if stalled(counts):
+        lines.append(f'**告警分析中断**：{counts["timeout"]} 条告警超时未判断，没有分析，下面的结论不完整。'
+                     '请查看服务健康（`dsh-superagent status` 的 evals、models）。')
+    if rotation:
+        at = parse_time(rotation['at']).astimezone(SHANGHAI)
+        lines.append(f'**主 Session 已自动更换**：{at:%m-%d %H:%M} 起，原 Session 上下文超出模型窗口，连续 {rotation.get("failures", "?")} 次压缩失败；'
+                     '新 Session 接手，工单和决策不受影响。')
     if answer.get('headline'):
         lines.append(str(answer['headline'])[:300])
     if attention is None:
@@ -771,7 +801,7 @@ def brief(args, now):
         attention = review(cited(proposed, tickets), lambda text: ask(args.base_url, key, args.model, text))
         if len(attention) < len(proposed):
             print(f'oncall-ticket-digest: {len(proposed) - len(attention)} of {len(proposed)} attention items left out by the checks', file=sys.stderr)
-        markdown = brief_markdown(answer, counts, args.hours, now, attention)
+        markdown = brief_markdown(answer, counts, args.hours, now, attention, master_rotation(args.url, since))
         if args.dry_run:
             print(markdown)
             return 0
