@@ -12,6 +12,8 @@ const SCRIPT = join(import.meta.dirname, '..', 'scripts', 'oncall-ticket-digest'
 const KEY = 'gateway-key-0123456789'
 let root: string, server: Server | undefined, api: Server | undefined, apiUrl: string
 let listed: string[] = []
+/** Alarm decisions the fake management API lists before its usual ones, and what its `GET state` adds. */
+let moreDecisions: Record<string, unknown>[] = [], moreState: Record<string, unknown> = {}
 let seen: { headers: Record<string, unknown>; body: { model: string; messages: { content: string }[] } }[] = []
 
 /** A ticket as the management API lists it: newest updated first, with the latest report's summary. */
@@ -25,7 +27,7 @@ const TICKETS = [ticket('aaaaaaaa', 30, 'p0 · provider-a 不可用', '计费停
 
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'ticket digest '))
-  listed = []
+  listed = []; moreDecisions = []; moreState = {}
   // The management API pages the ended tickets one at a time, so the script must follow next_offset and stop at the window.
   api = createServer((request, response) => {
     const url = new URL(request.url!, 'http://x')
@@ -33,10 +35,10 @@ beforeEach(async () => {
     if (request.headers['x-orchestrator-request'] !== '1') { response.writeHead(403); response.end(); return }
     if (url.pathname.endsWith('/state')) {
       response.writeHead(200, { 'content-type': 'application/json' })
-      response.end(JSON.stringify({ setup: { accounts: { feishu: { appId: 'cli_ours' } } } })); return
+      response.end(JSON.stringify({ setup: { accounts: { feishu: { appId: 'cli_ours' } } }, ...moreState })); return
     }
     if (url.pathname.endsWith('/decisions')) {
-      const items = [{ thread: 'feishu:oc_alerts:alert:k1', threadTitle: 'p1/Rule · a', at: new Date().toISOString(), reason: [{ code: 'routed', values: { ticket: 'aaaaaaaa' } }] },
+      const items = [...moreDecisions, { thread: 'feishu:oc_alerts:alert:k1', threadTitle: 'p1/Rule · a', at: new Date().toISOString(), reason: [{ code: 'routed', values: { ticket: 'aaaaaaaa' } }] },
         { thread: 'feishu:oc_alerts:alert:k2', threadTitle: 'p2/Other · b', at: new Date().toISOString(), reason: [{ code: 'said', values: { text: 'repeat' } }] },
         { thread: 'feishu:oc_alerts:om_x', at: new Date().toISOString(), reason: [{ code: 'routed', values: { ticket: 'aaaaaaaa' } }] },
         { thread: 'feishu:oc_alerts:alert:k3', threadTitle: 'p1/Rule · c', at: new Date().toISOString(), reason: [{ code: 'routed', values: { ticket: 'bbbbbbbb' } }] }]
@@ -346,5 +348,30 @@ it('posts a short alarm summary with --brief: counts, then only attention items 
   expect(sent).not.toContain('旧链接 404 很多')
   expect(sent).not.toContain('没有工单的猜测')
   expect(sent).toContain('**持续中的已知问题**\n- 旧链接 404（7 条）')
+  expect(sent).not.toMatch(/告警分析中断|主 Session 已自动更换/)
   expect(existsSync(join(root, 'known.json'))).toBe(false)
+})
+
+it('says first in --brief that the analysis stalled when most alarms timed out, and that the main Session was replaced', async () => {
+  const now = new Date().toISOString()
+  moreDecisions = Array.from({ length: 4 }, (_, i) => ({ thread: `feishu:oc_alerts:alert:t${i}`, threadTitle: 'p1/Rule · t', at: now,
+    kind: 'unavailable', reason: [{ code: 'timeout' }] }))
+  moreState = { masterRotation: { from: 'orchestrator-a', to: 'orchestrator-a-r202612021037', at: new Date(Date.now() - 1800_000).toISOString(),
+    failures: 3, since: '2026-12-02T09:00:00.000Z' } }
+  const result = await digest(await gateway({ headline: '分析停了', attention: [] }), '--brief')
+  expect(result.code, result.stderr).toBe(0)
+  const [head, stall, rotation] = readFileSync(join(root, 'sent.md'), 'utf8').split('\n')
+  expect(head).toContain('7 条告警：新开工单 0 · 复核 2 · 重复已跳过 0 · 恢复 0 · 超时未判断 4 · 其他 1')
+  expect(stall).toMatch(/^\*\*告警分析中断\*\*：4 条告警超时未判断/)
+  expect(rotation).toMatch(/^\*\*主 Session 已自动更换\*\*：\d\d-\d\d \d\d:\d\d 起，原 Session 上下文超出模型窗口，连续 3 次压缩失败/)
+})
+
+it('leaves a replacement of the main Session before the window out of --brief, and calls a few timeouts no stall', async () => {
+  moreDecisions = [{ thread: 'feishu:oc_alerts:alert:t0', threadTitle: 'p1/Rule · t', at: new Date().toISOString(), kind: 'unavailable', reason: [{ code: 'timeout' }] }]
+  moreState = { masterRotation: { from: 'a', to: 'b', at: new Date(Date.now() - 5 * 3600_000).toISOString(), failures: 3, since: 'x' } }
+  const result = await digest(await gateway({ headline: '一切正常', attention: [] }), '--brief')
+  expect(result.code, result.stderr).toBe(0)
+  const sent = readFileSync(join(root, 'sent.md'), 'utf8')
+  expect(sent).toContain('超时未判断 1')
+  expect(sent).not.toMatch(/告警分析中断|主 Session 已自动更换/)
 })
