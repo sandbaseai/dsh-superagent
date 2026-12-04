@@ -220,6 +220,17 @@ export class Sessions {
         execute: (args, execution) => execute(schema.parse(args), execution.signal) }))
     }
   }
+  /**
+   * Why the main Session cannot take a step, or undefined: its last compactions all failed, so its context only grows, or it
+   * waits on a model budget retry. Either clears once a step of it succeeds.
+   */
+  masterStalled(): string | undefined {
+    const id = this.host.masterId
+    const compaction = this.compactionHealth.list().find(item => item.sessionId === id)
+    if (compaction) return `its last ${compaction.failures} context compactions failed (${compaction.cause})`
+    const retry = this.retryHealth.get(id)
+    return retry ? `${retry.provider} is over its model budget` : undefined
+  }
   /** Returns `sessionId`'s active model-budget retry state (`{ model_retry }`) for status listings, or `{}` when not waiting on one. */
   modelRetry(sessionId: string | undefined) {
     const retry = sessionId ? this.retryHealth.get(sessionId) : undefined

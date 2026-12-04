@@ -330,6 +330,27 @@ it('accepts silently under a rule that says so, gives the worker the rule proced
   expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: '看到这个问题我试了一下，能复现，修复需要较大改动，已记在 #123。' })).toEqual({ status: 'sent' })
 })
 
+it('gives a main Session whose compactions keep failing one inferred card in a while, records the others unavailable, and all once one succeeds', async () => {
+  const { session } = agents.get(runtime.masterId) as unknown as { session: unknown }
+  const compaction = (seq: number, error?: string) => (runtime as unknown as { ctx: Context }).ctx.emit('session/event', session as never,
+    { type: 'compaction/end', seq, time: Date.now(), data: { compactionId: `c${seq}`, turn: seq, ...error ? { error } : {} } } as never)
+  for (let seq = 1; seq <= 3; seq++) compaction(seq, '429 credits used up')
+  const cards = () => relays(runtime.masterId).filter(item => item.kind === 'candidate').map(item => item.trigger_id)
+  const probe = feishu('11', '这个按钮颜色不对', { mentions: [] }), held = feishu('12', '那个页面也慢', { mentions: [] })
+  await receive(probe); await receive(held)
+  expect(cards()).toEqual([probe.id])
+  expect(runtime.store.decisions.byThread(`feishu:${CHAT}:om_12`)[0]).toMatchObject({ kind: 'unavailable',
+    reason: [{ code: 'modelUnavailable', values: { text: 'its last 3 context compactions failed (rate limit or credits)' } }] })
+  // A person's explicit request still goes to the Session.
+  const asked = feishu('13', '@bot 看下这个报错')
+  await receive(asked)
+  expect(cards()).toEqual([probe.id, asked.id])
+  compaction(4)
+  const later = feishu('14', '又慢了', { mentions: [] })
+  await receive(later)
+  expect(cards()).toEqual([probe.id, asked.id, later.id])
+})
+
 it('records worker reports, binds the task PR, ends the ticket on ready without a PR, and relays attention', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   deliveries.mockClear()
