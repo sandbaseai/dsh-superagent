@@ -5,6 +5,7 @@
 export const REASONS = {
   said: '{text}',
   timeout: 'Assessment timed out',
+  modelUnavailable: 'Not assessed: the main Session cannot take a step ({text})',
   policyChanged: 'Policy changed during assessment',
   noAdmissible: 'No admissible trigger',
   startedTicket: 'Already started ticket {ticket}',

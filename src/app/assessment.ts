@@ -71,7 +71,11 @@ export interface AssessorHost {
   /** Delivers a candidate card to the main Session once per request ID, resolving after the Session receives it. */
   deliver(requestId: string, text: string): Promise<void>
   candidateCard(candidate: Candidate): Promise<Record<string, unknown>>
+  /** Why the main Session cannot take a step, or undefined while it can. */
+  stalled?(): string | undefined
 }
+/** How often a stalled main Session still gets an inferred candidate's card, the others being recorded unavailable. */
+export const PROBE_MS = 15 * 60_000
 
 /** Schema for bounded context or repository read requests during an active evaluation (`orchestrator_eval_read`). */
 export const EvalReadSchema = z.object({
@@ -100,12 +104,22 @@ export class MasterAssessor implements Assessor {
   /** Per-evaluation read caches and thread contexts, keyed by `evalId`. */
   private readonly evals = new Map<string, EvalReads>()
   private readonly controller = new AbortController()
+  /** When a card last reached a main Session that could not take a step. */
+  private probed = -Infinity
   /** Registers the handler that relays each Eval's candidate card, which a link lookup may delay for seconds. */
   constructor(private readonly host: AssessorHost) {
     // Start the evaluation deadline only after the main Session receives the candidate card, so a busy Session does not consume evaluation time.
     host.effects.handle('assessment', async ({ triggerId }, evalId) => {
       const candidate = this.host.engine.candidate(triggerId)
       if (candidate?.evalId !== evalId) return
+      // A card a stalled main Session cannot assess would only grow its context until no compaction fits the model; one in
+      // PROBE_MS still goes, so a step runs and its compaction clears the stall once the model answers again.
+      const stalled = candidate.strength === 'explicit' ? undefined : this.host.stalled?.()
+      if (stalled && Date.now() - this.probed < PROBE_MS) {
+        this.host.engine.decide(triggerId, { kind: 'unavailable', reason: { code: 'modelUnavailable', values: { text: stalled } }, evalId })
+        return
+      }
+      if (stalled) this.probed = Date.now()
       await this.host.deliver(`candidate:${evalId}`, JSON.stringify({ kind: 'candidate', ...await this.host.candidateCard(candidate) }))
       this.host.engine.candidateDelivered(evalId)
     }, { limit: () => host.paused() ? 0 : 4 })
