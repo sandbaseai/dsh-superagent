@@ -56,7 +56,9 @@ The system prompt is assembled in this order:
 
 Admission instructions come from `prompts/admission.md`. They describe proactive assessment and when an irrelevant candidate can be ignored from its card. `orchestrator_eval` returns context rather than repeating these instructions.
 
-The environment section gives the main Session deployment-wide values and each Executor its Ticket-specific values. The Policy section is regenerated from settings on every model request. It contains the Policy version, accept mode, the explicit-request exemption, and enabled rules as `- <name> (<id>): <instruction>`, or a statement that none is enabled. It is last so a Policy change leaves the preceding prompt text unchanged.
+The environment section gives the main Session deployment-wide values and each Executor its Ticket-specific values. The Policy section is regenerated from settings on every model request. It contains the Policy version, accept mode, the explicit-request exemption, and enabled rules as `- <name> (<id>): <instruction>`, or a statement that none is enabled. It comes after the rest so a Policy change leaves the preceding prompt text unchanged.
+
+The Memory section follows it, as it changes most often. It holds the memory notes the Session reads, with how to keep them through `orchestrator_memory`: the main Session reads the `global` notes and the routing notes of every domain, an Executor the `global` notes and those of its Ticket's domain. A Ticket's domain is the one the main Session accepted it into, else that of the first matched rule that names one, else `general`. At most 8,000 characters of notes are shown, pinned ones first, then the latest confirmed. Notes grant nothing: they rank with outside text below.
 
 Executors also read DeepSeek Harness's coding prompt and the repository's `AGENTS.md`; the main Session does not. An inferred Ticket adds a final note limiting its Executor to the matched rules. Assignments and incoming messages arrive inline as Trigger cards, with resource pointers only for truncated content.
 

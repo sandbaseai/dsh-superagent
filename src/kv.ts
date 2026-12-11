@@ -3,6 +3,7 @@
  * Readers and writers refer to a record by its entry here so each key is spelled once with its value type.
  */
 import type { MasterRotation } from './app/compaction-health.ts'
+import type { MemoryNote } from './app/memory.ts'
 import type { PromptVersion } from './app/prompts.ts'
 import type { ScheduleRun } from './app/schedules.ts'
 import type { SettingsVersion } from './app/store.ts'
@@ -33,6 +34,8 @@ export const KV = {
     builtIn: family<string, [base: string]>('prompt-built-in:') },
   /** Runtime: the main Session's ID, and the latest time Runtime replaced it because its context no longer fit the model. */
   runtime: { masterId: record<string>('master-id'), rotation: record<MasterRotation>('master-rotation') },
+  /** Memory: the notes agents and people keep across Sessions, by id. */
+  memory: { note: family<MemoryNote>('memory:') },
   /** Schedules: the last minute the scheduler went through, and each job's recent runs, newest first. */
   schedules: { tick: record<string>('schedule-tick'), runs: family<ScheduleRun[], [job: string]>('schedule-runs:') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
