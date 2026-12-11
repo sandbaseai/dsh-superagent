@@ -51,6 +51,11 @@ function RuleRow({ rule, expanded, onToggle, onChange, onDuplicate, onRemove }: 
       <div className="dt-rule-body">
         <Field label={t('ruleName')}><Input value={rule.name} required maxLength={LIMITS.ruleName} onChange={event => onChange({ ...rule,
           name: event.target.value })} /></Field>
+        <Field label={t('ruleDomain')} hint={t('ruleDomainHint')}><Input className="dt-mono" value={rule.domain ?? ''} spellCheck={false}
+          pattern="[a-z][a-z0-9\-]{0,31}" maxLength={32} placeholder="general" onChange={event => {
+            const { domain: _domain, ...rest } = rule
+            onChange(event.target.value ? { ...rest, domain: event.target.value } : rest)
+          }} /></Field>
         <Field label={t('ruleInstruction')}>
           <textarea className="dt-textarea" rows={4} required maxLength={LIMITS.ruleInstruction} value={rule.instruction}
             placeholder={t('ruleInstructionPlaceholder')}

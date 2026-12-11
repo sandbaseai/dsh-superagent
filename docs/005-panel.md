@@ -12,7 +12,7 @@ Opening the panel answers three questions, in this order:
 
 ## Tabs
 
-The tabs follow the workflow: **Overview**, **Live**, **Source**, **Trigger**, **Eval**, **Execution**, and **Settings**. Until repository and account setup succeeds, Overview shows what is missing and links to the relevant setting.
+The tabs follow the workflow: **Overview**, **Live**, **Source**, **Trigger**, **Eval**, **Execution**, **Schedule**, **Memory** and **Settings**. Until repository and account setup succeeds, Overview shows what is missing and links to the relevant setting.
 
 | Tab | Shows |
 | --- | --- |
@@ -22,7 +22,8 @@ The tabs follow the workflow: **Overview**, **Live**, **Source**, **Trigger**, *
 | Trigger | Threads filtered by Subscribed, Evaluating, New Triggers in 24 h, or All Threads. Each Thread shows its Triggers newest first, Decisions and Subscriptions |
 | Eval | Decisions with their reason and matched rules |
 | Execution | Executor state, Pause processing, and Tickets filtered by Open, Pending, Working, Waiting for a Trigger or Ended. Ticket details show actions, authorization, waiting Inputs, Subscriptions and Assignments |
-| Settings | Sources, Eval, Execution, Prompts and Deployment. Each group includes its save history |
+| Memory | The memory notes by scope, `global` then each domain, with each scope's use of its limits. Each note shows its kind, who wrote it, its tickets, when it was last confirmed and when it expires; a person adds, edits, pins and deletes notes here. A note a person wrote or edited is theirs: agents do not change or delete it |
+| Settings | Sources, Eval, Execution, Prompts and Deployment. Each group includes its save history. A rule's domain is set with the rule in Eval |
 
 ### Reading individual records
 

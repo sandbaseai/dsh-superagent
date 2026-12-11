@@ -7,6 +7,7 @@ import { QUIET_REASONS, UserError, followupOwners, key, reasonText, type Decisio
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
 import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
+import { MEMORY_KINDS, MEMORY_LIMITS, MemoryRefused, type Memory } from '../memory.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
 import type { Sessions } from '../sessions.ts'
@@ -26,6 +27,7 @@ export interface MainToolsHost {
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly resources: ResourceHost
+  readonly memory: Memory
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
   sendReplies(): Promise<void>
@@ -52,6 +54,7 @@ const RouteItemSchema = z.object({
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
   acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
+  domain: z.string().nullish().describe('accept: its line of work, a domain the Memory section names; omit for general.'),
   resume: z.boolean().nullish().describe('attach: resume an ended ticket for it.'),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
   reply: z.string().nullish().describe(`ignore of an explicit request: one sentence of at most ${IM_WORDS} words in the source language, posted as a reply to it, saying why it is not done and what a person can do to move it forward.`),
@@ -67,6 +70,7 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
   worktree_name: { check: WorktreeNameSchema, reads: ['accept'], needs: ['accept'] },
   acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
+  domain: { check: z.string(), reads: ['accept'], needs: [] },
   reason: { check: z.string().max(500), reads: ['ignore', 'stop'], needs: ['ignore'] },
   reply: { check: AcknowledgementSchema, reads: ['ignore'], needs: [] },
   quiet: { check: z.enum(QUIET_REASONS), reads: ['ignore'], needs: [] },
@@ -98,9 +102,11 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
   if (earlier && item.kind === 'ignore') return { refused: `Decided in this call with ${earlier}, whose Decision took its batch` }
   switch (item.kind) {
     case 'accept': {
+      const domains = host.memory.domains()
+      if (item.domain && !domains.includes(item.domain)) return { refused: `Unknown domain ${item.domain}: use one of ${domains.join(', ')}` }
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
-        acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note })
+        acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note, ...item.domain ? { domain: item.domain } : {} })
       // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
       if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
       if (decision.id === before) {
@@ -110,6 +116,7 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
     }
     case 'attach': {
       const ticket = host.quietly(() => host.engine.attach(item.ticket_id!, item.trigger_id, item.note ?? undefined, item.resume ?? false))
+      host.memory.confirm(ticket.id)
       return { reason: 'Attached: the ticket follows the trigger\'s thread and receives the trigger', ticketId: ticket.id }
     }
     // Through `engine.decide`, so only a person's message the gate admits with explicit strength stops a ticket.
@@ -157,6 +164,42 @@ function routeTool(host: MainToolsHost): Tool {
     },
   })
 }
+/**
+ * `orchestrator_memory`: write or delete one memory note as `author`. A refusal says why, such as a full scope, so the Session
+ * can merge or delete notes instead.
+ */
+export function memoryTool(memory: Memory, author: Parameters<Memory['write']>[1], worker?: { domain: string }): Tool {
+  const kinds = worker ? MEMORY_KINDS.filter(kind => kind !== 'routing') : MEMORY_KINDS
+  return tool({
+    name: 'orchestrator_memory',
+    description: 'Write or delete a note of the Memory section.',
+    schema: z.object({
+      operation: z.enum(['write', 'delete']),
+      id: z.string().optional().describe('The note to replace or delete; omit to add one.'),
+      ...worker ? {} : { scope: z.string().optional().describe('global or domain:<name>') },
+      kind: z.enum(kinds as [string, ...string[]]).optional(),
+      text: z.string().max(MEMORY_LIMITS.text * 2).optional(),
+      tickets: z.array(z.string()).max(MEMORY_LIMITS.tickets).optional().describe('Full ids of the tickets it comes from.'),
+    }).strict(),
+    execute: async args => {
+      const input = args as { operation: 'write' | 'delete'; id?: string; scope?: string; kind?: string; text?: string; tickets?: string[] }
+      try {
+        if (input.operation === 'delete') {
+          if (!input.id) return { refused: 'delete needs id' }
+          memory.remove(input.id, author)
+          return { deleted: input.id }
+        }
+        const scope = worker ? `domain:${worker.domain}` : input.scope
+        if (!scope || !input.kind || !input.text) return { refused: `write needs ${worker ? '' : 'scope, '}kind and text` }
+        const note = memory.write({ id: input.id, scope, kind: input.kind as never, text: input.text, tickets: input.tickets ?? [] }, author)
+        return { written: { id: note.id, scope: note.scope, kind: note.kind, tickets: note.tickets } }
+      } catch (error) {
+        if (error instanceof MemoryRefused) return { refused: error.message }
+        throw error
+      }
+    },
+  })
+}
 /** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
 export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
   const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
@@ -164,6 +207,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal)),
     routeTool(host),
+    memoryTool(host.memory, { kind: 'router', session: agent.id }),
     tool({
       name: 'orchestrator_ticket_retry',
       description: 'Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends.',

@@ -90,6 +90,8 @@ export interface PanelServer {
   settings: Settings; revisions: Record<string, number>
   /** Runs of the scheduled jobs in `settings.schedules`, by job id; `GET schedules` lists them with the jobs. */
   runs: Record<string, ApiResponse<'GET schedules'>['jobs'][number]['runs']>
+  /** Memory notes `GET memory` lists; a person's writes replace or add one. */
+  notes: ApiResponse<'GET memory'>['notes']
   prompts: PromptsView
   tickets: { open: TicketRow[]; ended: TicketRow[] }; ticketDetails: Record<string, TicketPageView>
   threads: ThreadRow[]
@@ -285,7 +287,7 @@ function initial(): PanelServer {
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
         name: 'Widgets Bot' } } },
-    settings, revisions: { policy: 3, eval: 1, executor: 0 }, runs: {},
+    settings, revisions: { policy: 3, eval: 1, executor: 0 }, runs: {}, notes: [],
     prompts: { masterId: 'master', sections: TEAM_SECTIONS, skillName: SKILL_NAME.source, builtin: ['feishu', 'github'],
       skillPrefix: SKILL_PREFIX, revision: 0, current: { ...defaults, config: defaultPrompts() },
       defaults: defaultPrompts(), parts: Object.entries(builtInParts()).map(([key, part]) => ({ key, ...part, base: builtInBase(part.text) })),
@@ -403,6 +405,29 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     return { restarting, revision: server.revisions[block] }
   } },
   'GET policy/history': { answer: () => server.history },
+  'GET memory': { answer: () => ({ domains: ['alert', 'general'], kinds: ['routing', 'fact', 'procedure', 'pitfall', 'question'],
+    limits: { text: 300, tickets: 3, scopeNotes: 20, scopeChars: 4000, sectionChars: 8000 }, notes: server.notes }) },
+  'POST memory': { body: true, answer: ({ body }) => {
+    const at = '2026-12-04T08:00:00.000Z'
+    const note = { id: `m${server.notes.length + 1}`, scope: body.scope, kind: body.kind, text: body.text, tickets: body.tickets ?? [], by: 'person' as const,
+      createdAt: at, updatedAt: at, confirmedAt: at, ...body.pinned ? { pinned: true as const } : {} }
+    server.notes = [...server.notes, { ...note, active: true, expiresAt: null }]
+    return note
+  } },
+  'PUT memory/:id': { body: true, answer: ({ params, body }) => {
+    const before = server.notes.find(note => note.id === params.id)
+    if (!before) return refuse(404, 'Note not found')
+    const { pinned: _pinned, ...rest } = before
+    const note = { ...rest, scope: body.scope, kind: body.kind, text: body.text, tickets: body.tickets ?? [], by: 'person' as const,
+      ...body.pinned ? { pinned: true as const } : {} }
+    server.notes = server.notes.map(item => item.id === params.id ? note : item)
+    return note
+  } },
+  'DELETE memory/:id': { answer: ({ params }) => {
+    if (!server.notes.some(note => note.id === params.id)) return refuse(404, 'Note not found')
+    server.notes = server.notes.filter(note => note.id !== params.id)
+    return { deleted: params.id }
+  } },
   'GET schedules': { answer: () => ({ paused: server.settings.paused, jobs: server.settings.schedules.jobs.map(job => ({ ...job,
     running: server.runs[job.id]?.[0]?.outcome === 'running', next: job.enabled ? '2026-09-23T04:05:00Z' : null,
     runs: server.runs[job.id] ?? [] })) }) },

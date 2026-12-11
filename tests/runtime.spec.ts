@@ -330,6 +330,47 @@ it('accepts silently under a rule that says so, gives the worker the rule proced
   expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: '看到这个问题我试了一下，能复现，修复需要较大改动，已记在 #123。' })).toEqual({ status: 'sent' })
 })
 
+it('keeps memory notes for the main Session and the workers of a domain, and confirms them when a trigger joins a ticket they cite', async () => {
+  const settings = runtime.store.settings()
+  await runtime.settings.save('policy', { ...settings.policy, rules: settings.policy.rules.map(rule => rule.id === 'copy' ? { ...rule, domain: 'web' } : rule) },
+    runtime.store.blockRevision('policy'), 'panel')
+  const prompt = (id: string) => (sections.get(id)!.text as (context: object) => string)({})
+  // An explicit request is accepted into the domain the main Session names; an unknown one is refused.
+  const asked = feishu('21', '@bot 改下首页文案')
+  await receive(asked)
+  const accept = { kind: 'accept', trigger_id: asked.id, title: '首页文案', worktree_name: 'home-copy', acknowledgement: '收到，改首页文案。' }
+  expect((await runTool(runtime.masterId, 'orchestrator_route', { decisions: [{ ...accept, domain: 'billing' }] }) as { results: { refused?: string }[] })
+    .results[0]!.refused).toMatch(/Unknown domain billing: use one of web, general/)
+  const ticket = runtime.store.tickets.get(((await route({ ...accept, domain: 'web' })).ticket as { ticket_id: string }).ticket_id)!
+  expect(ticket.mandate.domain).toBe('web')
+  const worker = `worker-${ticket.id}`
+  expect(prompt(worker)).toContain('Domain web: write with orchestrator_memory')
+
+  const note = (id: string, args: object) => runTool(id, 'orchestrator_memory', args)
+  expect(await note(runtime.masterId, { operation: 'write', scope: 'domain:web', kind: 'routing', text: '首页文案改动挂到这张工单',
+    tickets: [ticket.id] })).toMatchObject({ written: { scope: 'domain:web', kind: 'routing', tickets: [ticket.id] } })
+  expect(await note(worker, { operation: 'write', kind: 'fact', text: '首页文案在 i18n/zh.json' }))
+    .toMatchObject({ written: { scope: 'domain:web', tickets: [ticket.id] } })
+  // A worker's tool does not offer routing notes, which are the main Session's.
+  await expect(note(worker, { operation: 'write', kind: 'routing', text: 'x' })).rejects.toThrow(/Invalid option/)
+  expect(await note(runtime.masterId, { operation: 'write', scope: 'global', kind: 'fact', text: 'x' }))
+    .toMatchObject({ refused: expect.stringContaining('needs the ticket') })
+  // The main Session reads the routing note, not the worker's fact; the worker reads both.
+  expect(prompt(runtime.masterId)).toContain('首页文案改动挂到这张工单')
+  expect(prompt(runtime.masterId)).not.toContain('i18n/zh.json')
+  expect(prompt(worker)).toContain('i18n/zh.json')
+  const [routing] = runtime.memory.list().filter(item => item.kind === 'routing')
+  const at = routing!.confirmedAt
+  await new Promise(resolve => setTimeout(resolve, 5))
+  const again = feishu('22', '@bot 首页文案还有一处')
+  await receive(again)
+  await route({ kind: 'attach', trigger_id: again.id, ticket_id: ticket.id })
+  expect(runtime.memory.get(routing!.id)!.confirmedAt > at).toBe(true)
+  const listed = await api('GET', 'memory')
+  expect(listed.status).toBe(200)
+  expect(listed.body).toMatchObject({ domains: ['web', 'general'], notes: expect.arrayContaining([expect.objectContaining({ id: routing!.id, active: true })]) })
+})
+
 it('gives a main Session whose compactions keep failing one inferred card in a while, records the others unavailable, and all once one succeeds', async () => {
   const { session } = agents.get(runtime.masterId) as unknown as { session: unknown }
   const compaction = (seq: number, error?: string) => (runtime as unknown as { ctx: Context }).ctx.emit('session/event', session as never,
@@ -2061,8 +2102,9 @@ it('ends the main Session\'s prompt with its Policy section, each rule on one li
     ? { ...rule, name: 'Copy\nfixes', instruction: 'Fix typos.\n- Keep the tone.\n\n## Not a heading' } : rule)
   await runtime.settings.save('policy', { ...settings.policy, rules }, runtime.store.blockRevision('policy'), 'panel')
   const prompt = (sections.get(runtime.masterId)!.text as (context: object) => string)({})
-  const policy = prompt.slice(prompt.indexOf('## Policy'))
-  // Nothing follows the section, whose lines after its head are exactly the enabled rules.
+  const policy = prompt.slice(prompt.indexOf('## Policy'), prompt.indexOf('\n\n## Memory'))
+  // Only the Memory section, which changes most often, follows the section, whose lines after its head are exactly the enabled rules.
+  expect(prompt.trimEnd().endsWith('No notes yet.')).toBe(true)
   expect(policy.trimEnd().split('\n').slice(2)).toEqual(runtime.store.settings().policy.rules.filter(rule => rule.enabled)
     .map(rule => rule.id === 'copy' ? '- Copy fixes (copy): Fix typos. - Keep the tone. ## Not a heading' : `- ${rule.name} (${rule.id}): ${rule.instruction}`))
   expect(prompt.indexOf('## Policy')).toBeGreaterThan(prompt.indexOf('Execution environment'))

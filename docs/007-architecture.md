@@ -196,6 +196,8 @@ That context supplies deployment and commands, setup readiness (`ready`, `config
 
 ### Schedules
 
+`Memory` (`src/app/memory.ts`) keeps the notes agents and people want every later Session to have, which compaction may drop and a new main Session would not have: which ticket an alarm kind joins, a fact or procedure of one line of work, a pitfall, a question waiting for a person. Facts about Triggers, Decisions and Tickets stay in their tables; static knowledge stays in prompts, skills and the repository's `AGENTS.md`. A note has a scope, `global` or `domain:<name>`, where the domains are those the rules name plus `general`, and a kind: `routing`, `fact`, `procedure`, `pitfall` or `question`. The main Session writes any scope; an Executor writes only its Ticket's domain, never routing notes, and its notes cite its Ticket; an agent's note must cite a ticket that exists. People write through the panel, and agents do not change a person's note. Each scope holds at most 20 notes and 4,000 characters among those still in prompts. A routing note leaves prompts 7 days after it was last confirmed, any other kind after 30, and a pinned one never; a trigger attached to a ticket a note cites confirms it, and so does writing it again. An expired note stays listed 30 more days, then it is removed. `Sessions` appends the Memory section to each Session's prompt on every model request, so a new note reaches the next request.
+
 `Schedules` (`src/app/schedules.ts`) runs the scheduled jobs of the `schedules` settings block. A job is a shell command with a five-field cron expression, an IANA time zone and a timeout; it runs as `/bin/sh -c <command>` in the service user's home directory through the DSH subprocess runtime, which drops credential-shaped environment variables, and the lifetime or the timeout stops it.
 
 `start`, called with the background loops, marks a run a previous process left `running` as `interrupted`, then goes through the minutes once a minute. A round starts each enabled job whose expression names a minute after `schedule-tick`, at most 15 minutes back, so a minute a restart missed still runs, once. A job has one run at a time; a scheduled minute while its previous run continues, or while processing is paused or setup waits, is recorded as `skipped`. `run(id)`, for the panel, starts a run now, also while paused. `view` lists the jobs with their next minute and their last 20 runs, each with its outcome and the ends of its output. The Runtime waits in `idle` for running commands at shutdown, before the Store closes.
@@ -337,6 +339,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/cache.ts` | `TextCache`: texts kept in memory within a size, the least recently used dropped first |
 | `src/app/settings.ts` | Settings |
 | `src/app/schedules.ts` | Schedules, the scheduler of scheduled jobs, and `ScheduleRun`, a record of one run |
+| `src/app/memory.ts` | `Memory`, the memory notes in `KV.memory`: writes checked against their author, scope limits and tickets, expiry, and the Memory section a Session reads; a Ticket's domain |
 | `src/app/settings-history.ts` | `policyHistory`: each saved settings revision with what it changed from the one before |
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
@@ -400,6 +403,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/live.tsx` | The live view: Sources, Router and worker slots as linked cards, the state in one sentence, and the trace of the latest Ticket, polled every 2 seconds |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/schedule.tsx` | The Schedule status, with each job's next and recent runs and a run by hand, and the scheduled jobs settings |
+| `src/client/memory.tsx` | The Memory page: notes by scope, which a person adds, edits, pins and deletes |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
 | `src/client/settings-kit.tsx` | The building blocks of settings blocks: the settings the stage groups share, `useBlockDraft`, the fields, among them a Source kind's, and the history of saves |
@@ -451,6 +455,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, the refusals of the pause, a sync and a block, and the scheduled jobs a tool cannot save |
+| `tests/memory.spec.ts` | Memory notes: domains, writes and refusals by author, scope limits, expiry and confirmation, and the section each role reads |
 | `tests/schedules.spec.ts` | Cron expressions, and the scheduler: due minutes, the catch-up after a restart, skipped minutes, runs by hand, the kept runs and the health entry |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |
@@ -473,6 +478,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |
 | `tests/panel-overview.spec.tsx`, `panel-live.spec.tsx`, `panel-source.spec.tsx`, `panel-trigger.spec.tsx`, `panel-eval.spec.tsx`, `panel-execution.spec.tsx` | Each page of the panel, against a fake management API answered by route |
 | `tests/panel-schedule.spec.tsx` | The Schedule status and the scheduled jobs settings |
+| `tests/panel-memory.spec.tsx` | The Memory page, and a rule's domain |
 | `tests/panel-settings.spec.tsx`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, drafts and history, the prompts, the Deployment page, and the panel's search, glossary and route memory |
 | `tests/draft.spec.ts`, `tests/prompt-config.spec.ts`, `tests/markdown.spec.ts`, `tests/marks.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; the Markdown subset and its links; the mark of every state the views classify |
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |
