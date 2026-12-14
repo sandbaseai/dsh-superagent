@@ -37,6 +37,8 @@ export interface SessionsHost {
   environment(ticket: Ticket): Variable[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
   tools(agent: Agent, ticket?: Ticket): Tool[]
+  /** The memory notes the main Session (`ticket === undefined`) or `ticket`'s worker reads, as a prompt section. */
+  memory?(ticket?: Ticket): string
   /** Called once when the main Session's last compactions all failed with context overflow, which no restart of it fixes. */
   masterOverflowed?(status: CompactionFailureStatus): void
 }
@@ -274,7 +276,9 @@ export class Sessions {
       const version = this.promptFor(agent, context.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
+      // The notes come last: they change more often than the rest, so the prefix a provider caches stays the same.
+      const memory = master ? host.memory?.() : current ? host.memory?.(current) : undefined
+      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}${memory ? `\n\n${memory}` : ''}`
     }, ...(master ? { complete: true } : {}) }))
     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
     const skillScope = agent.ctx.inject(['skills'], scope => {

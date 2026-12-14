@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { SettingsSchema, assessmentOutcome, policyEffects, settingsPolicy, policyVersion, allowedSender, anyoneAllowed, type Settings } from '../src/policy.ts'
+import { PolicyConfigSchema, SettingsSchema, assessmentOutcome, policyEffects, settingsPolicy, policyVersion, allowedSender, anyoneAllowed, type Settings } from '../src/policy.ts'
 import type { MandateBasis } from '../src/core/index.ts'
 import { migrateSettings } from '../src/app/migration.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
@@ -292,6 +292,11 @@ describe('assessment outcomes', () => {
     expect(assessmentOutcome(accept(settings('observe')), settings('observe'), 'inferred'))
       .toMatchObject({ kind: 'ignore', reason: { code: 'observed', values: { text: 'asked' } }, audit: { would_accept: true } })
     expect(assessmentOutcome(accept(auto, false), auto, 'inferred')).toMatchObject({ kind: 'ignore', reason: { code: 'noRuleMatched' } })
+    expect(outcome).not.toHaveProperty('domain')
+    // The ticket takes the domain of the first matched rule that names one.
+    const domains = { ...auto, policy: { ...auto.policy, rules: auto.policy.rules.map((rule, index) => index ? { ...rule, domain: 'web' } : rule) } }
+    expect(assessmentOutcome(accept(domains), domains, 'inferred')).toMatchObject({ kind: 'accept', domain: 'web' })
+    expect(PolicyConfigSchema.safeParse({ rules: [{ id: 'a', name: 'A', enabled: true, instruction: 'x', domain: 'Web' }] }).success).toBe(false)
     expect(() => assessmentOutcome({ ...accept(auto), rule_assessments: [] }, auto, 'inferred')).toThrow('Exactly one assessment for every enabled rule')
     expect(() => assessmentOutcome({ ...accept(auto), intent_evidence: null }, auto, 'inferred')).toThrow('Acceptance requires intent_evidence')
     const scope = { scope: () => ({ listened: true as const, observed: true }) }

@@ -130,6 +130,8 @@ export interface Mandate {
   basis: MandateBasis
   actor: ActorRef
   scope: string
+  /** The line of work it belongs to, such as alerts or development, whose memory notes its worker reads. */
+  domain?: string
 }
 
 /** Active trigger evaluation on a thread; at most one exists per thread. */

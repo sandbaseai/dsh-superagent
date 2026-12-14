@@ -10,6 +10,7 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
 import { KV } from '../kv.ts'
+import { MEMORY_KINDS, MEMORY_LIMITS, MemoryRefused, type Memory } from './memory.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
@@ -33,6 +34,7 @@ import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 
 export interface HttpHost {
   readonly store: Store
+  readonly memory: Memory
   /** Feishu message links resolved since startup, used by search to match AppLink URLs. */
   readonly sourceLinks: Pick<TextCache, 'entries'>
   readonly sources: SourceRegistry
@@ -101,6 +103,7 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   }
   if (error instanceof SetupError) return [400, { error: error.message, setup: error.problem }]
   if (error instanceof RouteError) return [error.status, { error: error.message }]
+  if (error instanceof MemoryRefused) return [400, { error: error.message }]
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
   if (error instanceof SettingsConflict || error instanceof PromptConflict) return [409, { error: error.message }]
   return [500, { error: error instanceof Error ? error.message : String(error) }]
@@ -231,8 +234,23 @@ function routes(runtime: HttpHost): Routes {
       return savePrompts(runtime, request.config, request.baseRevision, 'panel')
     },
     'POST prompts/preview': async input => runtime.prompts.preview(await promptBody(input)),
+    'GET memory': () => ({ domains: runtime.memory.domains(), kinds: MEMORY_KINDS, limits: MEMORY_LIMITS,
+      notes: runtime.memory.list().map(note => ({ ...note, active: runtime.memory.active(note), expiresAt: runtime.memory.expiresAt(note) ?? null })) }),
+    'POST memory': async ({ body }) => runtime.memory.write(MemoryBodySchema.parse(await body()), PERSON),
+    'PUT memory/:id': async ({ params, body }) => {
+      if (!runtime.memory.get(params.id)) throw new RouteError(404, 'Note not found')
+      return runtime.memory.write({ ...MemoryBodySchema.parse(await body()), id: params.id }, PERSON)
+    },
+    'DELETE memory/:id': ({ params }) => {
+      if (!runtime.memory.get(params.id)) throw new RouteError(404, 'Note not found')
+      runtime.memory.remove(params.id, PERSON)
+      return { deleted: params.id }
+    },
   }
 }
+const PERSON = { kind: 'person' } as const
+const MemoryBodySchema = z.object({ scope: z.string().min(1).max(40), kind: z.enum(MEMORY_KINDS), text: z.string().max(MEMORY_LIMITS.text * 2),
+  tickets: z.array(z.string().max(64)).max(MEMORY_LIMITS.tickets).optional(), pinned: z.boolean().optional() }).strict()
 function decoded(segment: string): string {
   try { return decodeURIComponent(segment) } catch { throw new RouteError(400, 'A path segment has a malformed escape') }
 }
