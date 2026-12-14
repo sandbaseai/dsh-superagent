@@ -274,6 +274,10 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-status-text[data-state='warning'] { color: var(--dsw-alias-state-warn-primary); }
 .dt-status-text[data-state='error'] { color: var(--dsw-alias-state-error-primary); }
 .dt-row-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* A note's text wraps: its kind tag and status keep to the first line. */
+.dt-memory-title { align-items: baseline; }
+.dt-memory-title .dt-tag { flex: none; }
+.dt-memory-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .dt-lv { white-space: nowrap; }
 .dt-lv-label { color: var(--dsw-alias-label-caption); }
 .dt-lv-value { color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
