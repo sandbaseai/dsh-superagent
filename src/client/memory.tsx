@@ -51,10 +51,10 @@ function NoteRow({ view, note, onSave, onDelete }: { view: MemoryView; note: Not
   }
   return <li className="dt-row" data-inactive={note.active ? undefined : true}>
     <div className="dt-row-main">
-      <div className="dt-row-title"><span className="dt-tag" data-tone="neutral">{t(`memoryKind.${note.kind}`)}</span>
+      <div className="dt-row-title dt-memory-title"><span className="dt-tag" data-tone="neutral">{t(`memoryKind.${note.kind}`)}</span>
+        <span className="dt-memory-text">{note.text}</span>
         {note.pinned && <span className="dt-status-text" data-state="done">{t('memoryPinned')}</span>}
-        {!note.active && <span className="dt-status-text" data-state="idle">{t('memoryExpired')}</span>}
-        <span>{note.text}</span></div>
+        {!note.active && <span className="dt-status-text" data-state="idle">{t('memoryExpired')}</span>}</div>
       <div className="dt-row-meta">
         <span className="dt-mono">{note.id}</span>
         <span>{note.by === 'person' ? t('memoryByPerson') : t('memoryByAgent', { session: note.session ?? '' })}</span>

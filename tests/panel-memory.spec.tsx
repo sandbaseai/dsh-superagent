@@ -20,6 +20,10 @@ it('lists the notes by scope with who wrote them and their usage, and shows an e
   expect(text()).toContain('f321cf46')
   expect(text()).toContain(zh.memoryUsage.replace('{notes}', '1').replace('{max}', '20').replace('{chars}', String(ANCHOR.text.length)).replace('{maxChars}', '4000'))
   expect(all('.dt-status-text').map(item => item.textContent)).toContain(zh.memoryExpired)
+
+  // A long note wraps in its own column: the kind tag leads its first line and the status ends it.
+  expect([...[...document.querySelectorAll('.dt-memory-title')].at(-1)!.children].map(child => child.className))
+    .toEqual(['dt-tag', 'dt-memory-text', 'dt-status-text'])
 })
 
 it('adds a pinned note, edits it and deletes it after confirming', async () => {
