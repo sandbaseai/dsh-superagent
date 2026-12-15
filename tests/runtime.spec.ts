@@ -2132,3 +2132,15 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
 })
+
+it('does not report a zero cost for a missing worker session after the background lookup', async () => {
+  const { ticket } = await acceptedTicket()
+  runtime.engine.stopTicket(ticket.id)
+  await runtime.idle()
+  agents.delete(`worker-${ticket.id}`)
+  controller.inspect.mockRejectedValue(new Error('session not found'))
+  await api('GET', 'live')
+  await vi.waitFor(() => expect(controller.inspect).toHaveBeenCalledWith(`worker-${ticket.id}`))
+  const { body } = await api('GET', 'live')
+  expect((body as { recent: unknown[] }).recent[0]).not.toHaveProperty('cost')
+})

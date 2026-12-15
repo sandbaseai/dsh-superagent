@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Operator-side export of two weeks of worker usage. Never give the analyst the source database or billing ledger."""
+import argparse
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import re
+import runpy
+import sqlite3
+import sys
+
+
+def iso(at):
+    return at.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+
+
+def instant(value):
+    return datetime.fromisoformat(value.replace('Z', '+00:00'))
+
+
+def export(database, sessions, end, ledger, reader):
+    start = end - timedelta(days=14)
+    windows, days = {}, {}
+    with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=3) as db:
+        db.execute('pragma query_only=on')
+        query = """select id, json_extract(value,'$.createdAt') from ticket
+                   where json_extract(value,'$.createdAt') >= ? and json_extract(value,'$.createdAt') < ? order by id"""
+        for ticket, created in db.execute(query, (iso(start), iso(end))):
+            at = instant(created)
+            days[ticket] = (at - start).days
+            windows[ticket] = (round(at.timestamp()*1000), round(end.timestamp()*1000))
+    charges, currency = {}, None
+    if ledger is not None:
+        currency = ledger['currency']
+        if (ledger['start'] != iso(start) or ledger['end'] != iso(end) or ledger['scope'] != 'worker-before-first-report'
+                or not re.fullmatch('[A-Z]{3}', currency)):
+            raise ValueError()
+        for row in ledger['rows']:
+            ticket, cost = row['ticket'], row['costMicros']
+            if ticket not in windows or ticket in charges or type(cost) is not int or not 0 <= cost < 2**53:
+                raise ValueError()
+            charges[ticket] = cost
+    counts = Counter()
+    rows = {k: dict(day=days[k], costMicros=charges.get(k), usage=None, tools=None) for k in windows}
+    for key, trace in reader(sessions, windows, counts, classify=True, windows=windows, accounting=True):
+        usage = trace['usage']
+        if not usage['reportSeen'] or usage['incomplete']:
+            continue
+        if usage['messages']:
+            rows[key]['usage'] = {k: usage[k] for k in ('inputTokens', 'outputTokens', 'messages', 'calls')}
+        if not usage['unpaired']:
+            tools = {}
+            for step, outcome in zip(trace['steps'], trace['observations']):
+                tool = tools.setdefault(step[0], Counter())
+                tool['reads'] += 1
+                tool['errors'] += int(outcome == 'error')
+                tool['uncertain'] += int(outcome in ('partial', 'unknown'))
+                tool['processErrors'] += int(step[3])
+            rows[key]['tools'] = tools
+    return dict(scope='worker-before-first-report', start=iso(start), end=iso(end), currency=currency,
+                messages=counts['messages'], pricedMessages=counts['pricedMessages'], rows=list(rows.values()))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('database', type=Path)
+    parser.add_argument('sessions', type=Path)
+    parser.add_argument('--end', required=True)
+    parser.add_argument('--billing', type=Path)
+    args = parser.parse_args()
+    try:
+        end = instant(args.end)
+        if iso(end) != args.end or not args.end.endswith('Z') or end > datetime.now(timezone.utc):
+            raise ValueError()
+        reader = runpy.run_path(str(Path(__file__).with_name('oncall-traces')))['read_workers']
+        ledger = json.loads(args.billing.read_bytes()) if args.billing else None
+        if args.billing and not isinstance(ledger, dict):
+            raise ValueError()
+        print(json.dumps(export(args.database, args.sessions, end, ledger, reader), sort_keys=True))
+    except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError, OverflowError, sqlite3.Error):
+        sys.exit('oncall-cost-export: invalid source, window or billing data')

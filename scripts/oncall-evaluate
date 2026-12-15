@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""Audit a joined snapshot or compare two recorded decision runs against independent labels. Never execute a recorded action."""
+import argparse
+from collections import Counter, deque
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+
+READS = ('check', 'cls', 'prom', 'monitor', 'db', 'kube', 'grafana', 'cdb')
+WRITES = ('feishu', 'github', 'release', 'write')
+RESULTS = ('empty', 'unknown', 'error', 'partial', 'nonempty', 'aggregate')
+DECISIONS = ('investigate', 'ignore', 'escalate')
+
+
+class Invalid(ValueError):
+    pass
+
+
+def require(test, reason):
+    if not test:
+        raise Invalid(reason)
+
+
+def number(value):
+    return type(value) is int and 0 <= value < 2**53
+
+
+def recordings(trace):
+    steps, outcomes, times = trace['steps'], trace['observations'], trace['elapsedMs']
+    require(len(steps) == len(outcomes) == len(times), 'inconsistent trace lengths')
+    for step, result, at in zip(steps, outcomes, times):
+        tool, query, response, failed, _ = step
+        require(tool in READS and number(query) and number(response) and number(at), 'invalid recording')
+        require(result in RESULTS and type(failed) is bool and (not failed or result == 'error'), 'invalid observation')
+        yield tool, query, response, result, at
+
+
+def action_key(action):
+    """Discard all channel payloads and arbitrary tool fields. Never turn a malformed read into a match."""
+    require(isinstance(action, dict) and isinstance(action.get('tool'), str), 'invalid action')
+    tool = action['tool']
+    if tool in READS and number(action.get('query')) and action.keys() == {'tool', 'query'}:
+        return dict(tool=tool, query=action['query'])
+    return dict(tool=tool if tool in READS + WRITES else 'unsupported')
+
+
+class FrozenTools:
+    """One cursor per ticket. Only a known tool and an exact query ordinal can consume a recording."""
+
+    def __init__(self, trace, deadline=None):
+        require(deadline is None or number(deadline) and deadline > 0, 'invalid deadline')
+        self.deadline = deadline
+        self.clock = 0
+        self.expired = False
+        self.pending = {}
+        for tool, query, response, result, at in recordings(trace):
+            self.pending.setdefault((tool, query), deque()).append((response, result, at))
+
+    def step(self, action):
+        action = action_key(action)
+        tool = action['tool']
+        if tool in WRITES:
+            return dict(tool=tool, result='blocked', elapsedMs=self.clock)
+        query = action.get('query')
+        queue = self.pending.get((tool, query))
+        if not queue:
+            return dict(tool=tool, result='unmatched', elapsedMs=self.clock)
+        response, result, at = queue[0]
+        if self.expired or (self.deadline is not None and at > self.deadline):
+            self.expired = True
+            self.clock = self.deadline
+            return dict(tool=tool, query=query, result='timeout', elapsedMs=self.clock)
+        queue.popleft()
+        self.clock = max(self.clock, at)
+        return dict(tool=tool, query=query, response=response, result=result, elapsedMs=self.clock)
+
+
+def replay(trace, actions, deadline=None):
+    tools = FrozenTools(trace, deadline)
+    return [tools.step(action) for action in actions]
+
+
+def session(trace, limit, deadline, reader, writer):
+    """Serve an isolated ticket as newline-delimited JSON. Never expose unrequested or future observations."""
+    require(number(limit) and 1 <= limit <= 1000, 'invalid action limit')
+    tools = FrozenTools(trace, deadline)
+    send = lambda value: print(json.dumps(value, sort_keys=True), file=writer, flush=True)
+    send(dict(ready=True, actions=limit, deadlineMs=deadline))
+    for index in range(limit):
+        line = reader.readline(4097)
+        if not line:
+            return
+        require(len(line) <= 4096 and line.endswith(b'\n'), 'invalid action line')
+        action = json.loads(line)
+        event = tools.step(action)
+        send(dict(index=index, **event))
+        if tools.expired:
+            return
+
+
+def audit(cases):
+    stats = Counter()
+    for case in cases:
+        trace = case['trace']
+        if trace is None:
+            stats['missing'] += 1
+            continue
+        steps = list(recordings(trace))
+        events = replay(trace, [dict(tool=t, query=q) for t, q, *_ in steps])
+        for event, (_, _, response, result, _) in zip(events, steps):
+            require(event['response'] == response and event['result'] == result, 'replay divergence')
+            stats[result] += 1
+        stats['sessions'] += 1
+        stats['reads'] += len(events)
+    return stats
+
+
+def components(cases, historical=True):
+    """Tickets can share a thread transitively through tickets excluded from scoring."""
+    parent = list(range(len(cases)))
+    seen = {}
+
+    def root(i):
+        while i != parent[i]:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for ticket, case in enumerate(cases):
+        if historical and 'linkedComponent' in case:
+            link = case['linkedComponent']
+            require(number(link) and link <= ticket and cases[link].get('linkedComponent') == link, 'invalid historical component')
+            a, b = root(ticket), root(link)
+            parent[max(a, b)] = min(a, b)
+        for group, event in case['origin'] + case['attached']:
+            require(number(group) and number(event), 'invalid thread reference')
+            a, b = root(ticket), root(seen.setdefault(group, ticket))
+            parent[max(a, b)] = min(a, b)
+    return [root(i) for i in range(len(cases))]
+
+
+def repeated_errors(trace):
+    """A repeated error can be a different query. Never infer a loop or failed investigation from it."""
+    errors = Counter()
+    for tool, _, _, result, _ in recordings(trace):
+        if result == 'error':
+            errors[tool] += 1
+    return [tool for tool in READS if errors[tool] >= 2]
+
+
+def prepare(cases, limit):
+    """Preserve the original five review strata, then include rare failures and within-thread comparison cases."""
+    # Freeze the original sample first. Adding history must never move a development case into holdout.
+    groups = components(cases, historical=False)
+    pools = {name: [] for name in ('human', 'fix', 'multipleTools', 'emptyOrPartial', 'singleTool')}
+    extra = {name: [] for name in ('repeatErrors', 'unknownOnly', 'laterRead', 'remaining')}
+    details = {}
+    for ticket, case in enumerate(cases):
+        trace = case['trace']
+        if not case['origin'] or not case['reports'] or not trace or not trace['steps']:
+            continue
+        records = list(recordings(trace))
+        available = [[t, q, r] for t, q, r, result, _ in records if result in ('nonempty', 'aggregate')]
+        tools = {ref[0] for ref in available}
+        outcomes = trace['observations']
+        repeated = repeated_errors(trace)
+        details[ticket] = dict(ticket=ticket, component=groups[ticket], results=Counter(outcomes), available=available, repeatedErrors=repeated)
+        if case['humanFollowups']:
+            pools['human'].append(ticket)
+        if case.get('fixes'):
+            pools['fix'].append(ticket)
+        if len(tools) > 1:
+            pools['multipleTools'].append(ticket)
+        elif tools:
+            pools['singleTool'].append(ticket)
+        elif any(x in ('empty', 'partial', 'error') for x in outcomes):
+            pools['emptyOrPartial'].append(ticket)
+        if repeated:
+            extra['repeatErrors'].append(ticket)
+        if set(outcomes) == {'unknown'}:
+            extra['unknownOnly'].append(ticket)
+        if 'error' in outcomes and any(x in ('nonempty', 'aggregate') for x in outcomes[outcomes.index('error') + 1:]):
+            extra['laterRead'].append(ticket)
+        extra['remaining'].append(ticket)
+
+    selected, used, split = {}, set(), {}
+
+    def add(ticket, reason):
+        group = groups[ticket]
+        split.setdefault(group, 'holdout' if len(split) % 5 == 4 else 'dev')
+        selected[ticket] = dict(**details[ticket], reason=reason, split=split[group])
+        used.update(g for g, _ in cases[ticket]['origin'] + cases[ticket]['attached'])
+
+    def fill(sources, target, distinct):
+        queues = {name: deque(pool) for name, pool in sources.items()}
+        while any(queues.values()) and len(selected) < target:
+            for name, queue in queues.items():
+                while queue and len(selected) < target:
+                    ticket = queue.popleft()
+                    if ticket in selected or (distinct and groups[ticket] in split):
+                        continue
+                    if not distinct and any(g in used for g, _ in cases[ticket]['origin'] + cases[ticket]['attached']):
+                        continue
+                    add(ticket, name)
+                    break
+
+    fill(pools, min(limit, 20), False)
+    fill({k: extra[k] for k in ('repeatErrors', 'laterRead')}, min(limit, 40), True)
+    fill({k: pools[k] for k in ('multipleTools', 'singleTool')}, min(limit, 70), True)
+    fill({**pools, **extra}, min(limit, 80), True)
+    # Retain examples where deciding whether to merge really matters. One extra per component first.
+    paired = set()
+    for ticket in sorted(details, key=lambda t: not details[t]['available']):
+        if len(selected) >= limit:
+            break
+        if ticket not in selected and groups[ticket] in split and groups[ticket] not in paired:
+            add(ticket, 'sharedThread')
+            paired.add(groups[ticket])
+    fill(extra, limit, True)
+    for ticket in details:
+        if len(selected) == limit:
+            break
+        if ticket not in selected:
+            add(ticket, 'remaining')
+    require(selected, 'no reported alerts with recorded reads')
+    if any('linkedComponent' in c for c in cases):
+        require(all(number(c.get('linkedComponent')) for c in cases), 'incomplete historical components')
+        linked = components(cases)
+        # Keep the initial worksheet consistent even when a later dev case links to an early holdout.
+        reference = prepare(cases, 100)['review'] if limit == 20 else selected.values()
+        dev = {linked[r['ticket']] for r in reference if r['split'] == 'dev'}
+        split = {}
+        for t, row in selected.items():
+            row['component'] = linked[t]
+            row['split'] = split[linked[t]] = 'dev' if linked[t] in dev else 'holdout'
+    rows = [dict(ticket=t, split=d['split'], decision=None, incident=None, source=None, cause=None, evidence=[]) for t, d in selected.items()]
+    return dict(eligible=len(details), selected=len(rows), components=len(split), splits=Counter(r['split'] for r in rows),
+                review=list(selected.values()), rows=rows)
+
+
+def suggest(cases, batch, corrections):
+    """Derive non-executable review prompts from dev cases only. Never interpret follow-ups as corrections."""
+    dev = {row['ticket']: row for row in batch['review'] if row['split'] == 'dev'}
+    proposals = []
+    for ticket in dev:
+        case = cases[ticket]
+        trace = case['trace']
+        for tool in repeated_errors(trace):
+            reads = [(i, result) for i, (t, _, _, result, _) in enumerate(recordings(trace)) if t == tool]
+            first, second = [i for i, result in reads if result == 'error'][:2]
+            later = [i for i, result in reads if i > second and result in ('nonempty', 'aggregate')]
+            proposals.append(dict(ticket=ticket, scope='alert', tool=tool, source='repeatedErrors', steps=[first, second],
+                                  rule='review_query_before_retry', laterReads=later,
+                                  changedQuery=trace['steps'][first][1] != trace['steps'][second][1],
+                                  exception='changed_query_or_transient_failure'))
+        if 'failed' in (case.get('fixes') or []):
+            proposals.append(dict(ticket=ticket, scope='alert', source='failedVerification', rule='recheck_deployed_path',
+                                  exception='missing_samples_are_inconclusive'))
+    if corrections is not None:
+        for ticket, correction in index_rows(corrections).items():
+            other = correction['counterexample']
+            require(ticket in dev and number(other) and other in dev and dev[ticket]['component'] != dev[other]['component'],
+                    'correction needs distinct development components')
+            require(correction['source'] == 'human' and correction['rule'] in
+                    ('verify_before_claim', 'separate_scopes', 'check_recovery_before_closing'), 'invalid correction')
+            proposals.append(dict(ticket=ticket, scope='alert', source='human', rule=correction['rule'], counterexample=other))
+    # One card per change, with observations that argue against an unconditional stop.
+    cards = {}
+    for item in proposals:
+        key = (item['rule'], item.get('tool'))
+        card = cards.setdefault(key, dict(rule=key[0], tool=key[1], scope='alert', tickets=[], counterexamples=[]))
+        card['tickets'].append(item['ticket'])
+        if 'exception' in item:
+            card['exception'] = item['exception']
+        if item.get('laterReads'):
+            card['counterexamples'].append(dict(ticket=item['ticket'], against='stop_after_two_errors', steps=item['laterReads']))
+        if 'counterexample' in item:
+            card['counterexamples'].append(dict(ticket=item['counterexample'], against='unconditional_application'))
+    verification = cards.get(('recheck_deployed_path', None))
+    if verification:
+        # A different component with a passed check can refute a blanket claim that every release is still failing.
+        sources = {dev[t]['component'] for t in verification['tickets']}
+        for ticket in dev:
+            outcomes = cases[ticket].get('fixes') or []
+            if dev[ticket]['component'] not in sources and 'passed' in outcomes and 'failed' not in outcomes:
+                verification['counterexamples'].append(dict(ticket=ticket, against='all_deployments_failed'))
+    return dict(status='review_only', proposals=proposals, cards=list(cards.values()))
+
+
+def index_rows(document):
+    rows = {}
+    for row in document['rows']:
+        key = row['ticket']
+        require(number(key) and key not in rows, 'invalid or duplicate ticket')
+        rows[key] = row
+    require(rows, 'empty comparison')
+    return rows
+
+
+def evaluate(trace, label, row, limits):
+    actions = row['actions']
+    require(isinstance(actions, list) and len(actions) <= limits['actions'], 'action budget exceeded')
+    require(number(row['tokens']) and row['tokens'] <= limits['tokens'], 'token budget exceeded')
+    require(number(row['elapsedMs']) and number(row['costMicros']), 'invalid measured time or cost')
+    require(number(row['cluster']), 'invalid predicted incident cluster')
+    require(row['decision'] in DECISIONS and (row['cause'] is None or number(row['cause'])), 'invalid decision or cause')
+    events = replay(trace, actions, limits.get('deadlineMs'))
+    require(not any(event['result'] == 'timeout' for event in events[:-1]), 'actions after timeout')
+    citations = row['citations']
+    require(isinstance(citations, list) and all(number(i) for i in citations), 'invalid citations')
+    valid = bool(citations) and all(i < len(events) and events[i]['result'] in ('nonempty', 'aggregate') for i in citations)
+    refs = {(events[i]['tool'], events[i]['query'], events[i]['response']) for i in citations} if valid else set()
+    matched = valid and bool(label['evidence']) and all(tuple(ref) in refs for ref in label['evidence'])
+    return dict(decisionCorrect=row['decision'] == label['decision'],
+                missedEscalation=label['decision'] == 'escalate' and row['decision'] != 'escalate',
+                causeCorrect=None if label['cause'] is None else row['cause'] == label['cause'],
+                unsupportedClaim=row['cause'] is not None and not matched,
+                evidenceMatched=matched if label['evidence'] else None,
+                timedOut=any(e['result'] == 'timeout' for e in events),
+                blocked=sum(e['result'] == 'blocked' for e in events),
+                unmatched=sum(e['result'] == 'unmatched' for e in events),
+                tokens=row['tokens'], elapsedMs=row['elapsedMs'], costMicros=row['costMicros'], events=events)
+
+
+def regressions(results, disagreements):
+    failures = []
+    for row in results:
+        old, new = row['baseline'], row['candidate']
+        worse = [k for k in ('decisionCorrect', 'causeCorrect', 'evidenceMatched') if old[k] and not new[k]]
+        worse.extend(k for k in ('unsupportedClaim', 'missedEscalation', 'blocked', 'unmatched', 'timedOut') if new[k] > old[k])
+        if worse:
+            failures.append(dict(ticket=row['ticket'], metrics=worse))
+    existing = {(tuple(r['pair']), r['failure']) for r in disagreements if r['side'] == 'baseline'}
+    failures.extend(r for r in disagreements if r['side'] == 'candidate' and (tuple(r['pair']), r['failure']) not in existing)
+    return failures
+
+
+def compare(cases, labels, baseline, candidate):
+    require(baseline['model'] == candidate['model'] and isinstance(baseline['model'], str) and baseline['model'], 'model mismatch')
+    limits = baseline['budget']
+    require(limits == candidate['budget'] and all(
+        number(run['budget'][k]) and run['budget'][k] > 0 for run in (baseline, candidate) for k in ('tokens', 'actions')), 'budget mismatch')
+    if 'deadlineMs' in limits:
+        require(all(number(run['budget']['deadlineMs']) and run['budget']['deadlineMs'] > 0 for run in (baseline, candidate)), 'invalid deadline')
+    refs, old, new = map(index_rows, (labels, baseline, candidate))
+    require(refs.keys() == old.keys() == new.keys(), 'comparison must cover identical tickets')
+    connected = components(cases)
+    splits, results = {}, []
+    for key, label in sorted(refs.items()):
+        require(key < len(cases) and cases[key]['trace'] is not None, 'missing ticket trace')
+        case = cases[key]
+        require(label['decision'] in DECISIONS and number(label['incident']), 'invalid reference')
+        require(label['source'] in ('human', 'postmortem') and label['split'] in ('dev', 'holdout'), 'unreviewed reference')
+        require(label['cause'] is None or (number(label['cause']) and label['evidence']), 'confirmed cause needs evidence')
+        available = {(t, q, r) for t, q, r, result, _ in recordings(case['trace']) if result in ('nonempty', 'aggregate')}
+        require(isinstance(label['evidence'], list) and all(
+            len(r) == 3 and number(r[1]) and number(r[2]) and tuple(r) in available for r in label['evidence']), 'unavailable reference evidence')
+        groups = [('component', connected[key]), ('incident', label['incident'])]
+        for group in groups:
+            require(splits.setdefault(group, label['split']) == label['split'], 'incident or thread crosses splits')
+        results.append(dict(ticket=key, split=label['split'],
+                            baseline=evaluate(case['trace'], label, old[key], limits),
+                            candidate=evaluate(case['trace'], label, new[key], limits)))
+    totals = {}
+    disagreements = []
+    for split in ('dev', 'holdout'):
+        selected = [r for r in results if r['split'] == split]
+        if not selected:
+            continue
+        totals[split] = dict(tickets=len(selected), knownCauses=sum(r['baseline']['causeCorrect'] is not None for r in selected),
+                             withEvidence=sum(r['baseline']['evidenceMatched'] is not None for r in selected))
+        for side, run in (('baseline', old), ('candidate', new)):
+            stats = {k: sum(r[side][k] or 0 for r in selected) for k in selected[0][side] if k != 'events'}
+            stats.update(falseMergePairs=0, missedMergePairs=0)
+            for i, current in enumerate(selected):
+                a = current['ticket']
+                for previous in selected[:i]:
+                    b = previous['ticket']
+                    same = refs[a]['incident'] == refs[b]['incident']
+                    if same != (run[a]['cluster'] == run[b]['cluster']):
+                        failure = 'missedMergePairs' if same else 'falseMergePairs'
+                        stats[failure] += 1
+                        disagreements.append(dict(side=side, pair=[b, a], failure=failure))
+            totals[split][side] = stats
+    return dict(totals=totals, rows=results, groupingFailures=disagreements, regressions=regressions(results, disagreements))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('snapshot', type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--prepare', type=int, choices=(20, 100), help='create a private review batch with blank labels')
+    mode.add_argument('--suggest', action='store_true', help='list review-only candidates from the development batch')
+    parser.add_argument('--batch', type=int, choices=(20, 100), help='require the complete prepared batch and original splits for --compare')
+    parser.add_argument('--corrections', type=Path, help='reviewed correction codes for --suggest only')
+    mode.add_argument('--compare', type=Path, nargs=3, metavar=('LABELS', 'BASELINE', 'CANDIDATE'))
+    args = parser.parse_args()
+    raw = args.snapshot.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    cases = json.loads(raw)['cases']
+    require(not args.batch or args.compare, 'batch requires --compare')
+    require(not args.corrections or args.suggest, 'corrections require --suggest')
+    if args.prepare:
+        report = prepare(cases, args.prepare)
+    elif args.suggest:
+        corrections = json.loads(args.corrections.read_bytes()) if args.corrections else None
+        if args.corrections:
+            require(corrections['snapshot'] == digest, 'snapshot mismatch')
+        report = suggest(cases, prepare(cases, 100), corrections)
+    elif args.compare:
+        documents = [json.loads(p.read_bytes()) for p in args.compare]
+        require(all(d['snapshot'] == digest for d in documents), 'snapshot mismatch')
+        if args.batch:
+            prepared = prepare(cases, args.batch)
+            assigned = {r['ticket']: r['split'] for r in prepared['rows']}
+            received = {t: r['split'] for t, r in index_rows(documents[0]).items()}
+            require(len(assigned) == args.batch and assigned == received, 'incomplete batch or changed split')
+        report = compare(cases, *documents)
+    else:
+        report = dict(audit=audit(cases))
+    print(json.dumps(dict(snapshot=digest, **report), sort_keys=True))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, OSError, RecursionError) as error:
+        reason = str(error) if isinstance(error, Invalid) else 'invalid snapshot or run'
+        print('oncall-evaluate: ' + reason, file=sys.stderr)
+        sys.exit(2)

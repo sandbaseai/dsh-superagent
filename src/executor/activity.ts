@@ -14,8 +14,8 @@ export interface Activity {
   lastTool?: { name: string; detail?: string; at: string }
   tools: number
   errors: number
-  /** Tokens the model read and wrote across the worker and its subagents. */
-  tokens: number
+  /** Sum of reported usage. Absent before the first answer, null if any answer lacks valid counts. */
+  tokens?: number | null
   /** Subagents whose turn runs now. */
   subagents: number
 }
@@ -40,7 +40,7 @@ export class Activities {
   private readonly records = new Map<string, Activity & { running: Set<string> }>()
   private entry(ticketId: string) {
     let record = this.records.get(ticketId)
-    if (!record) this.records.set(ticketId, record = { tools: 0, errors: 0, tokens: 0, subagents: 0, running: new Set() })
+    if (!record) this.records.set(ticketId, record = { tools: 0, errors: 0, subagents: 0, running: new Set() })
     return record
   }
   private readonly seeded = new Set<string>()
@@ -53,7 +53,7 @@ export class Activities {
     if (this.seeded.has(ticketId)) return
     this.seeded.add(ticketId)
     const running = this.records.get(ticketId)?.running ?? new Set<string>()
-    this.records.set(ticketId, { tools: 0, errors: 0, tokens: 0, subagents: running.size, running })
+    this.records.set(ticketId, { tools: 0, errors: 0, subagents: running.size, running })
     for (const event of events()) this.record(ticketId, event)
   }
   /** Record one event of the ticket's worker or of one of its subagents. */
@@ -71,7 +71,11 @@ export class Activities {
       if ((event as Extract<ActivityEvent, { type: 'tool/result' }>).data.message.isError) record.errors++
     } else {
       const usage = (event as Extract<ActivityEvent, { type: 'assistant/message' }>).data.usage
-      if (usage) record.tokens += usage.inputTokens + usage.outputTokens
+      if (record.tokens === null) return
+      const count = (n: number) => Number.isSafeInteger(n) && n >= 0
+      const total = usage && count(usage.inputTokens) && count(usage.outputTokens)
+        ? (record.tokens ?? 0) + usage.inputTokens + usage.outputTokens : null
+      record.tokens = Number.isSafeInteger(total) ? total : null
     }
   }
   /** A subagent of the ticket's worker started or ended its turn. */

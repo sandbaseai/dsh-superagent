@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Observe suppressed Feishu recurrences in a read-only snapshot. No routing, network, model, or state writes."""
+import argparse
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+import hashlib
+import itertools
+import json
+from pathlib import Path
+import re
+import sqlite3
+import sys
+
+
+MINUTE = timedelta(minutes=1)
+QUIET = 30 * MINUTE
+CONFIRM = 15 * MINUTE
+LOOKBACK = timedelta(hours=6)
+GATES = ('alert_recovered', 'alert_repeat', 'alert_analysed')
+QUERY = """
+select t.id,t.at,json_extract(t.value,'$.meta.chatId'),json_extract(t.value,'$.actor.id'),
+       json_extract(t.value,'$.meta.alert.policy'),json_extract(t.value,'$.meta.alert.key'),
+       json_extract(t.value,'$.threads[0].id'),json_extract(t.value,'$.meta.alert.status'),
+       json_extract(t.value,'$.meta.alert.ongoing'),json_extract(d.value,'$.at'),
+       json_extract(d.value,'$.kind'),json_extract(d.value,'$.reason'),json_extract(d.value,'$.triggerIds')
+from trigger t
+left join disposition p on p.id=t.id
+left join decision d on d.id=json_extract(p.value,'$.decisionId')
+where t.at>=? and t.at<? and json_extract(t.value,'$.source')='feishu'
+  and json_extract(t.value,'$.actor.source')='feishu' and json_type(t.value,'$.human')='false'
+  and json_extract(t.value,'$.threads[0].source')='feishu' and json_extract(t.value,'$.meta.alert.key') is not null
+  and json_extract(p.value,'$.filtered') is null
+order by t.at,t.id
+"""
+
+
+def iso(at):
+    return at.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+
+
+def parse(value):
+    at = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if iso(at) != value or not value.endswith('Z'):
+        raise ValueError()
+    return at
+
+
+def digest(*fields):
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+
+
+def recorded(identifier, kind, reasons, ids):
+    triggers = json.loads(ids or '[]')
+    if identifier not in triggers:
+        return 'unknown'
+    if kind != 'ignore':
+        return kind if kind in ('unavailable', 'accept', 'reopen', 'stop') else 'unknown'
+    gates = {r.get('code') for r in json.loads(reasons or '[]')
+             if r.get('triggerId', triggers[0] if len(triggers) == 1 else None) == identifier and r.get('code') in GATES}
+    return next(iter(gates)) if len(gates) == 1 else 'ignore'
+
+
+def observe(db, start, end, selected=None, details=False):
+    """Use the recorded decision as the baseline. Never feed a hypothetical recheck into later events."""
+    totals, days, events = defaultdict(Counter), defaultdict(Counter), []
+    recoveries, waiting = {}, {}
+    followups, outcomes = {}, defaultdict(Counter)
+
+    def finish(scope, at=None, items=()):
+        # Descriptive follow-up only. This never changes, removes or creates a candidate decision.
+        if scope not in followups:
+            return
+        anchor, rule = followups.pop(scope)
+        if at is None or at - anchor > CONFIRM:
+            category = 'censored' if anchor + CONFIRM >= end else 'noNotice'
+        elif len(items) != 1 or items[0][1] not in ('firing', 'recovered'):
+            category = 'ambiguous'
+        else:
+            category = items[0][1]
+        outcomes[rule][category] += 1
+
+    rejected = 0
+    rows = db.execute(QUERY, (iso(start - LOOKBACK - CONFIRM), iso(end)))
+    for stamp, chunk in itertools.groupby(rows, lambda r: r[1]):
+        at = parse(stamp)
+        batch = defaultdict(list)
+        for identifier, _, chat, bot, policy, key, thread, status, ongoing, decided, kind, reasons, ids in chunk:
+            if (not all(isinstance(x, str) and x for x in (chat, bot, policy, key)) or thread != f'{chat}:alert:{key}'):
+                rejected += int(at >= start)
+                continue
+            target = digest(chat, bot, policy)
+            if selected and target != selected:
+                continue
+            batch[target, key].append((identifier, status, ongoing, decided, kind, reasons, ids))
+        for scope, items in batch.items():
+            target, _ = scope
+            finish(scope, at, items)
+            previous, pending = recoveries.pop(scope, None), waiting.pop(scope, None)
+            for identifier, status, ongoing, decided, kind, reasons, ids in items:
+                verdict = 'pending'
+                if decided and parse(decided) < end:
+                    verdict = recorded(identifier, kind, reasons, ids)
+                metrics = ['events', verdict]
+                if len(items) > 1:
+                    metrics.append('simultaneous')
+                elif status == 'recovered' and verdict == 'alert_recovered':
+                    recoveries[scope] = (at, parse(decided))
+                elif status == 'firing' and verdict == 'alert_analysed':
+                    if previous and previous[1] < at and at - previous[0] <= LOOKBACK and ongoing is None:
+                        metrics.append('returned')
+                        if at - previous[0] >= QUIET:
+                            metrics.append('quietReturn')
+                            waiting[scope] = (at, parse(decided))
+                    elif pending and pending[1] < at and at - pending[0] <= CONFIRM:
+                        metrics.append('confirmedReturn')
+                if at < start:
+                    continue
+                totals[target].update(metrics)
+                if selected:
+                    days[(at - start).days].update(metrics)
+                    if metrics[-1] in ('quietReturn', 'confirmedReturn'):
+                        followups[scope] = (at, metrics[-1])
+                    if details and metrics[-1] in ('quietReturn', 'confirmedReturn'):
+                        events.append(dict(event=digest(target, identifier), offsetMs=(at - start) // timedelta(milliseconds=1),
+                                           recorded=verdict, candidate='reassess', rule=metrics[-1]))
+    result = dict(start=iso(start), end=iso(end), quietMinutes=30, confirmMinutes=15, lookbackHours=6)
+    if not selected:
+        return dict(result, rejectedScope=rejected, scopes=[dict(target=k, counts=v) for k, v in sorted(totals.items())])
+    for scope in list(followups):
+        finish(scope)
+    daily = [days[i] for i in range((end - start - timedelta(milliseconds=1)).days + 1)]
+    return dict(result, target=selected, counts=totals[selected], days=daily, nextNotice=outcomes, **({'changes': events} if details else {}))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('database', type=Path)
+    parser.add_argument('start', help='inclusive UTC timestamp with milliseconds')
+    parser.add_argument('end', help='exclusive UTC timestamp with milliseconds')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--inventory', action='store_true', help='private target fingerprints and counts only')
+    mode.add_argument('--target', help='one approved SHA-256 fingerprint of chat, bot and policy')
+    parser.add_argument('--changes', action='store_true', help='include private pseudonymous event references for the selected target')
+    args = parser.parse_args()
+    start, end = parse(args.start), parse(args.end)
+    if not start < end <= datetime.now(timezone.utc) or end - start > timedelta(days=31):
+        raise ValueError()
+    if (args.changes and not args.target) or (not args.inventory and not re.fullmatch('[a-f0-9]{64}', args.target)):
+        raise ValueError()
+    with sqlite3.connect(args.database.resolve().as_uri() + '?mode=ro', uri=True, timeout=2) as db:
+        db.execute('PRAGMA query_only=ON')
+        db.execute('BEGIN')
+        result = observe(db, start, end, args.target, args.changes)
+    print(json.dumps(result, sort_keys=True))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (sqlite3.Error, ValueError, OSError, TypeError, KeyError, IndexError, AttributeError, OverflowError):
+        sys.exit('oncall-shadow: invalid input or unavailable snapshot')

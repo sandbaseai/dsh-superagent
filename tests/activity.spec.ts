@@ -41,3 +41,19 @@ it('counts the subagents whose turn runs, reads a worker\'s Session once in plac
   activities.seed('t1', session)
   expect(reads).toBe(2)
 })
+
+it('distinguishes measured zero from empty, tool-only and incomplete usage records', () => {
+  const activities = new Activities()
+  activities.seed('empty', () => [])
+  activities.seed('tools', () => [call(1, 'read', {})])
+  activities.seed('zero', () => [answer(1, 0, 0)])
+  expect(activities.get('empty')?.tokens).toBeUndefined()
+  expect(activities.get('tools')).toMatchObject({ tools: 1 })
+  expect(activities.get('tools')?.tokens).toBeUndefined()
+  expect(activities.get('zero')?.tokens).toBe(0)
+  for (const [index, event] of [{ type: 'assistant/message', time: 2, data: {} }, answer(2, -1, 10), answer(2, 5, NaN),
+    answer(2, Number.MAX_SAFE_INTEGER, 2)].entries()) {
+    activities.seed(String(index), () => [answer(1, 1, 1), event, answer(3, 2, 2)])
+    expect(activities.get(String(index))?.tokens).toBeNull()
+  }
+})

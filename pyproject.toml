@@ -3,7 +3,7 @@
 target-version = "py38"
 line-length = 160
 extend-include = ["scripts/*"]
-extend-exclude = ["node_modules", "lib", ".artifacts", "scripts/__pycache__"]
+extend-exclude = ["node_modules", "lib", ".artifacts", "scripts/__pycache__", "scripts/*.mjs", "scripts/*.html"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "B", "UP", "SIM"]

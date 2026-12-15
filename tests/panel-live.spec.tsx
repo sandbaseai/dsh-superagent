@@ -53,7 +53,7 @@ it('lists the recently ended Tickets with how each ended and how long it took, l
   const section = all('.dt-section').find(item => item.textContent?.startsWith(zh.liveRecentTitle))!
   expect([...section.querySelectorAll('.dt-row-meta > span:first-child')].map(item => item.textContent)).toEqual(['已完成', '人工停止'])
   expect(section.textContent).toContain('从触发到结束 3 分钟')
-  expect(section.textContent).toContain('9 次工具调用96k tokens')
+  expect(section.textContent).toContain('9 次工具调用96,000 tokens')
   expect(section.textContent).toContain('上游 provider 限流，已自动恢复')
   await click('#130 拼写')
   expect(server.requests.some(request => request.path === 'tickets/t9')).toBe(true)
@@ -103,4 +103,40 @@ it('says when nothing is open, and shows the view in English', async () => {
   expect(document.querySelector('.dt-live-headline p')?.textContent).toBe('The Router is idle, no worker is at work.')
   expect(all('.dt-live-slot').map(slot => slot.getAttribute('data-state'))).toEqual(['free', 'free', 'free'])
   expect(all('.dt-live-link').some(link => link.getAttribute('data-flowing') === 'true')).toBe(true)
+})
+
+it('averages usage over recorded sessions only and links to the largest measured ticket', async () => {
+  const recent = server.live.recent
+  recent.push({ ...recent[0]!, id: 't10', title: 'Build', cost: { tokens: 104_000, tools: 5, errors: 2 } })
+  at({ page: 'live' })
+  await mount()
+  const usage = () => document.querySelector('.dt-recent-usage')?.textContent
+  for (const part of ['用量覆盖 2 / 3 单', '200,000 tokens', '平均每单 100,000 tokens', '14 次工具调用', '2 次出错']) expect(usage()).toContain(part)
+  await remount(en)
+  expect(usage()).toContain('Usage available for 2 / 3 tickets')
+  await click('Most tokens · 104,000 · Build')
+  expect(server.requests.some(request => request.path === 'tickets/t10')).toBe(true)
+})
+
+it('distinguishes missing session usage from measured zero', async () => {
+  server.live.recent = [server.live.recent[1]!]
+  at({ page: 'live' })
+  await mount()
+  expect(text()).toContain(zh.usageUnavailable)
+  server.live.recent = [{ ...server.live.recent[0]!, cost: { tokens: 0, tools: 0, errors: 0 } }]
+  await remount()
+  expect(text()).not.toContain(zh.usageUnavailable)
+  expect(document.querySelector('.dt-recent-usage')?.textContent).toContain('平均每单 0 tokens')
+  expect(all('.dt-recent-usage button')).toHaveLength(0)
+})
+
+it('keeps tool-only rows visible without treating missing model usage as measured zero', async () => {
+  server.live.recent[1] = { ...server.live.recent[1]!, cost: { tokens: null, tools: 4, errors: 1 } }
+  at({ page: 'live' })
+  await mount()
+  const summary = document.querySelector('.dt-recent-usage')!.textContent
+  expect(summary).toContain('用量覆盖 1 / 2 单')
+  expect(summary).toContain('平均每单 96,000 tokens')
+  expect(summary).toContain('9 次工具调用')
+  expect(text()).toContain('4 次工具调用 · 1 次出错')
 })
