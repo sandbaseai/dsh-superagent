@@ -414,6 +414,7 @@ it('relays a worker\'s report with its ticket card and the start of its summary,
   const report = relaysOf('worker_report').at(-1)!
   expect(report).toMatchObject({ ticket: { ticket_id: ticket.id, title: ticket.title }, trigger_id: trigger.id, state: 'ready', chars: summary.length,
     read: `ticket/${ticket.id}/result` })
+  expect(report.summary_complete).toBe(false)
   expect(String(report.summary)).toBe(summary.slice(0, 600))
   expect(report.ticket).not.toHaveProperty('preview')
   // The end of the ticket, which the ready report brought, comes with its card.
@@ -533,6 +534,31 @@ it('checks ticket-local evidence before closing a high-confidence alert and keep
   const completed = h.runtime.store.tickets.get(ticket.id)!
   expect(completed.ended?.outcome).toBe('completed')
   expect(completed.assignments.at(-1)?.report).toMatchObject({ summary, evidence: [{ ...good, tool: 'cls', partial: false }] })
+})
+
+it.each([1600, 1601])('routes a ready alert handoff of %i units and retains the full query log for reads', async length => {
+  const trigger = feishu('1', '@bot investigate')
+  trigger.meta.alert = { status: 'firing', key: 'example' }
+  const { ticket, sessionId } = await h.acceptedTicket(trigger)
+  const summary = '待'.repeat(length)
+  const submit = (evidence_appendix: string, state = 'ready') => h.runTool(sessionId, 'orchestrator_report', {
+    state, summary, evidence_appendix, assessment: { confidence: 'low', facts: [], inferences: [], unknown: ['cause'], unchecked: [] },
+  })
+  await expect(submit('Authorization: Bearer synthetic-credential')).rejects.toThrow(/credentials/)
+  await expect(submit('置信度：高')).rejects.toThrow(/receipt/)
+  await expect(submit('log', 'progress')).rejects.toThrow(/ready/)
+  expect(relaysOf('worker_report')).toHaveLength(0)
+  const log = 'internal query details'
+  await submit(log)
+  await h.runtime.idle()
+  const reports = relaysOf('worker_report')
+  expect(reports).toHaveLength(1)
+  const full = summary + '\n\n' + log
+  expect(reports[0]).toMatchObject({ summary_complete: length === 1600, confidence: 'low',
+    summary: length === 1600 ? summary : summary.slice(0, 600), read: `ticket/${ticket.id}/result` })
+  expect(JSON.stringify(reports)).not.toContain(log)
+  if (length > 1600) expect(reports[0]?.chars).toBe(full.length)
+  expect(await read(`ticket/${ticket.id}/result`)).toMatchObject({ text: full })
 })
 
 it('keeps an inconclusive alert readable without inventing evidence or treating unchecked work as failure', async () => {

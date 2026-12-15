@@ -640,7 +640,7 @@ These messages are steered into the main Session's turn:
 | --- | --- |
 | Candidate | Batch Trigger cards, Thread, `related_tickets`, `tickets_total`, `delivered_to`, referenced Tickets from Issue/PR links, `handed_back` reasons and the next action |
 | `follow_up` | One message as its Executor sees it, `replies_to`, receiving Tickets, and the reminder that Executors decide it while the main Session may only stop work |
-| `worker_report` | Ticket card, originating Trigger, state and summary up to 600 characters; `chars` and a read pointer when truncated |
+| `worker_report` | Ticket card, originating Trigger, state, summary, `summary_complete`, optional assessment confidence and a read pointer. Ready alerts carry up to 1,600 UTF-16 units of handoff text, other reports up to 600. Longer handoffs carry a 600-unit preview and full report length (`chars`). A ready alert may supply an `evidence_appendix` stored after the summary for on-demand reads. Completeness covers the handoff only. |
 | `worker_attention` | Ticket card carrying the question |
 
 Other notices are injected without waking the main Session: `ticket_ended`, `settings_saved`, prompt saves, Trigger requeues, dropped Subscriptions and context follows. A settings notice names the block, changed paths and `read: settings/<block>`. The main Session receives no redundant notice for a save, requeue, unsubscribe or attach it performed itself.
