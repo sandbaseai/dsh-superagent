@@ -86,6 +86,7 @@ export const MACHINE = { stateDir: '/srv/dsh-superagent', promptMaxChars: 100000
 type Settings = ReturnType<typeof SettingsSchema.parse>
 export interface PanelServer {
   joined?: Record<string, string>; joining?: Record<string, string>
+  incident?: ApiResponse<'GET tickets/:id/incident'>
   joinError?: string
   settings: Settings; revisions: Record<string, number>
   /** Runs of the scheduled jobs in `settings.schedules`, by job id; `GET schedules` lists them with the jobs. */
@@ -363,6 +364,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     'Unavailable Eval not found') },
   'GET tickets': { query: ['state', 'offset', 'limit'], answer: ({ query }) => page(server.tickets[query.state === 'ended' ? 'ended'
     : 'open']) },
+  'GET tickets/:id/incident': { answer: () => server.incident ?? null },
   'GET tickets/:id': { answer: ({ params }) => server.ticketDetails[params.id] ?? refuse(404, 'Ticket not found') },
   'POST tickets/:id/retry': { answer: ({ params }) => {
     const ticket = ticketOf(params.id)

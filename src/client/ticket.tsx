@@ -65,6 +65,85 @@ function Assignments({ ticket }: { ticket: TicketPageView }) {
       sessionId={item.ref} /></div>}
   </li>)}</ul>
 }
+type Assignment = TicketPageView['assignments'][number]
+function InvestigationReport({ report }: { report: NonNullable<Assignment['report']> }) {
+  const { t } = usePanel()
+  const { assessment } = report
+  const receipts = [...report.evidence ?? []].sort((a, b) => a.at - b.at)
+  const partial = receipts.filter(item => item.partial).length
+  const facts = assessment?.facts.flatMap(fact => {
+    const index = receipts.findIndex(item => !item.partial && item.id === fact.id)
+    return index < 0 ? [] : [<li key={fact.id + ':' + fact.claim}>[{index + 1}] {fact.claim}</li>]
+  })
+  return <div className="dt-investigation">
+    <div className="dt-row-meta">
+      <Tag tone="neutral">{t('assignmentReportShort', { state: valueLabel(t, 'report', report.state) })}</Tag>
+      {assessment && <Tag tone="info">{t(`confidence.${assessment.confidence}`)}</Tag>}
+      <When at={report.at} />
+    </div>
+    {partial > 0 && <p className="dt-banner">{t('incompleteReceipts', { count: partial })}</p>}
+    {!!facts?.length && <div><strong>{t('investigationFacts')}</strong><ul>{facts}</ul></div>}
+    {assessment && (['inferences', 'unknown', 'unchecked'] as const).map(key => assessment[key].length > 0 &&
+      <div key={key}><strong>{t(`assessment.${key}`)}</strong>
+        <ul>{assessment[key].map((item, index) => <li key={index}>{item}</li>)}</ul></div>)}
+    {receipts.length > 0 && <Details icon="hash" title={t('receipts', { count: receipts.length })}>
+      {receipts.map((item, index) => <div key={item.id} className="dt-receipt">
+        <div className="dt-row-meta"><strong>[{index + 1}] {item.tool}</strong><span>{item.env}</span>
+          <Tag tone={item.partial ? 'warning' : 'neutral'}>{t(item.partial ? 'receiptPartial' : 'receiptComplete')}</Tag>
+          <When at={new Date(item.at).toJSON() ?? undefined} /></div>
+        <code>{item.id}</code>
+      </div>)}
+    </Details>}
+  </div>
+}
+function IncidentTimeline({ id }: { id: string }) {
+  const { call, t } = usePanel()
+  const { data, error } = usePoll(() => call('GET tickets/:id/incident', { id }), [id], 30_000)
+  if (error || data === undefined) return <LoadState error={error} loading />
+  if (!data) return <Hint>{t('incidentUnavailable')}</Hint>
+  const dimensions = (keys: string[]) => keys.map(key => valueLabel(t, 'dimension', key)).join(t('listSeparator'))
+  return <>
+    <Hint>{t('incidentIntro')}</Hint>
+    {data.truncated && <p className="dt-banner">{t('incidentTruncated')}</p>}
+    <ol className="dt-list dt-incident">
+      {data.events.map((event, index) => <li key={index} className="dt-row">
+        <div className="dt-row-main">
+          <div className="dt-row-meta">
+            <When at={event.at} />
+            <Tag tone={event.state === 'recovered' ? 'neutral' : 'warning'}>{valueLabel(t, 'alarm', event.state)}</Tag>
+            {event.matched.map(key => <Tag key={key} tone="info">{valueLabel(t, 'signal', key)}</Tag>)}
+          </div>
+          <strong>{event.rule}</strong>
+          <div className="dt-row-meta">{Object.entries(event.labels).map(([key, value]) =>
+            <span key={key}>{valueLabel(t, 'dimension', key)} · {value}</span>)}</div>
+          {event.configured.length > 0 && <Hint>{t('incidentConfigured')} · {dimensions(event.configured)}</Hint>}
+          {event.missingScope.length > 0 && <Hint>{t('incidentMissing')} · {dimensions(event.missingScope)}</Hint>}
+          {event.ambiguous.length > 0 && <Hint>{t('incidentAmbiguous')} · {dimensions(event.ambiguous)}</Hint>}
+        </div>
+      </li>)}
+    </ol>
+  </>
+}
+function Investigation({ ticket }: { ticket: TicketPageView }) {
+  const { t } = usePanel()
+  const reports = ticket.assignments.flatMap(({ id, report, deliveredAt }, index) => {
+    if (!report?.assessment && !report?.evidence?.length) return []
+    const latest = index === ticket.assignments.length - 1
+    const stale = deliveredAt && Date.parse(deliveredAt) >= Date.parse(report.at)
+    return [latest ? <div key={id}>
+      {stale && <Hint>{t('reportSuperseded')}</Hint>}
+      <InvestigationReport report={report} />
+    </div> : <Details key={id} icon="queue" title={t('pastInvestigation', { number: index + 1 })}>
+      <InvestigationReport report={report} />
+    </Details>]
+  })
+  if (!reports.length) return null
+  const latest = ticket.assignments.at(-1)?.report
+  return <Section title={t('investigation')}>
+    {!latest?.assessment && !latest?.evidence?.length && <Hint>{t('noInvestigation')}</Hint>}
+    {reports.reverse()}
+  </Section>
+}
 function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: string }) {
   const { t, navigate } = usePanel()
   const { mandate, decision } = ticket
@@ -153,6 +232,10 @@ export function TicketPage({ id }: { id: string }) {
     {data.deliveryError && <p className="dt-banner dt-danger dt-mono">
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}
     </p>}
+    <Investigation ticket={data} />
+    {!!data.mandate.basis.scope?.alert && <Details key={data.id} icon="queue" title={t('incidentTitle')}>
+      <IncidentTimeline id={data.id} />
+    </Details>}
     <MandateDetails ticket={data} actor={actor} />
     {undelivered.length > 0 && <Section title={t('undeliveredInputs')} count={undelivered.length}>
       <Hint>{data.deliveryError ? t('inputRetryHint') : data.paused ? t('inputPausedHint') : t('inputWaitingHint')}</Hint>

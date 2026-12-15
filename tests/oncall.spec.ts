@@ -40,10 +40,10 @@ function config(env: string, lines: string[], mode = 0o600) {
 }
 const kubeConfig = (extra: string[] = []) => config('prod', ['KUBECONFIG=/tmp/kubeconfig', 'KUBE_CONTEXT="prod-ctx"',
   'KUBE_NAMESPACE=apps', ...extra])
-function run(args: string[], path = `${join(root, 'worker-bin')}:${join(root, 'bin')}:${process.env.PATH}`):
+function run(args: string[], path = `${join(root, 'worker-bin')}:${join(root, 'bin')}:${process.env.PATH}`, worker = {}):
   Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise(resolve => execFile('python3', [SCRIPT, ...args],
-    { env: { ...process.env, PATH: path, DSH_ONCALL_CONFIG_DIR: join(root, 'config') }, timeout: 20_000 },
+    { env: { ...process.env, ...worker, PATH: path, DSH_ONCALL_CONFIG_DIR: join(root, 'config') }, timeout: 20_000 },
     (error, stdout, stderr) => resolve({ code: typeof error?.code === 'number' ? error.code : 0, stdout, stderr })))
 }
 /** Start a server that records every request and answers `answer`. */
@@ -236,6 +236,20 @@ it('reports a CLS error without the secret', async () => {
   expect(JSON.parse(result.stdout).error).toEqual({ code: 'AuthFailure.SignatureFailure', message: 'bad key ***' })
   expect(result.stdout + result.stderr).not.toContain(SECRET_KEY)
   expect(JSON.parse(requests[0]!.body).TopicId).toBe('topic-default')
+})
+it.each([['syntax error near', 'syntax'], ['column cannot be resolved', 'schema']])('records CLS failure separately and suggests a bounded check for %s', async (message, category) => {
+  clsConfig(await serve({ Response: { RequestId: 'private-request', Error: { Code: 'FailedOperation.Query', Message: message + ' private-text' } } }))
+  const result = await run(['cls', '--env', 'prod', '--query', 'private-query'], undefined,
+    { DSH_SUPERAGENT_DIR: root, DSH_SUPERAGENT_TICKET: 'abcdef123456' })
+  expect(result.code).toBe(1)
+  expect(requests).toHaveLength(1)
+  const payload = JSON.parse(result.stdout)
+  expect(payload).toMatchObject({ category, failureId: expect.stringMatching(/^ev-[a-f0-9]{24}$/) })
+  expect(payload.nextCheck).not.toContain('private')
+  expect(payload.evidenceId).toBeUndefined()
+  const raw = readFileSync(join(root, '.oncall-evidence', payload.failureId), 'utf8')
+  expect(raw).not.toMatch(/private|topic-default|testsecret/)
+  expect(JSON.parse(raw)).toMatchObject({ failed: true, complete: false, tool: 'cls' })
 })
 it('allows plain HTTP to CLS only on loopback', async () => {
   clsConfig('http://cls.example.com')
@@ -509,4 +523,125 @@ it('lists monitor and prom only for complete configurations', async () => {
   expect(JSON.parse(result.stdout).envs).toEqual([expect.objectContaining({ name: 'a', tools: ['monitor', 'cdb', 'prom'] }),
     expect.objectContaining({ name: 'b', tools: ['grafana', 'prom'] }), expect.objectContaining({ name: 'c', tools: ['cls'], clsRegion: 'na-ashburn' })])
   for (const secret of [SECRET_ID, SECRET_KEY, GRAFANA_TOKEN, PROM_TOKEN]) expect(result.stdout + result.stderr).not.toContain(secret)
+})
+
+it('writes private ticket-local CLS receipts for distinct observations', async () => {
+  const ticket = 'abcdef0123456789'
+  const baseline = Date.now() - 600_000
+  const worker = { ...process.env, DSH_ONCALL_CONFIG_DIR: join(root, 'config'), DSH_SUPERAGENT_DIR: root, DSH_SUPERAGENT_TICKET: ticket }
+  function cli(file: string, ...args: string[]): Promise<{code: number; stdout: string; stderr: string}> {
+    return new Promise(resolve => execFile('python3', [file, ...args], { env: worker, timeout: 10000 },
+      (error, stdout, stderr) => resolve({ code: typeof error?.code === 'number' ? error.code : 0, stdout, stderr })))
+  }
+  const evidence = join(root, 'check.txt')
+  writeFileSync(evidence, 'Verify the original route after release using the same log query and traffic.')
+  const response = { Response: { ListOver: true, Results: [] as { Time: number; LogJson: string }[] } }
+  const url = await serve(response)
+  clsConfig(url)
+  config('another', [`CLS_SECRET_ID=${SECRET_ID}`, `CLS_SECRET_KEY=${SECRET_KEY}`, 'CLS_REGION=ap-singapore', 'CLS_TOPIC_ID=topic-default', `CLS_ENDPOINT=${url}`])
+  async function observe(statuses: number[], opts: { start?: number; env?: string; version?: string; path?: string; query?: string; complete?: boolean; width?: number } = {}) {
+    const start = opts.start ?? baseline + 300_000
+    response.Response.ListOver = opts.complete ?? true
+    response.Response.Results = statuses.map((status, i) => ({ Time: start + i, LogJson: JSON.stringify({
+      ...(opts.version === '' ? { request_uri: '/example', status_code: status }
+        : { path: opts.path ?? '/example?private-data', version: opts.version ?? 'v2.0.1', status }), message: 'private response' }) }))
+    const result = await cli(SCRIPT, 'cls', '--env', opts.env ?? 'prod', '--query', opts.query ?? 'private query', '--from', String(start), '--to', String(start + (opts.width ?? 60000)))
+    expect(result.code, result.stderr).toBe(0)
+    const id = JSON.parse(result.stdout).evidenceId
+    expect(id).toMatch(/^ev-[a-f0-9]{24}$/)
+    const file = join(root, '.oncall-evidence', id)
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+    expect(readFileSync(file, 'utf8')).not.toMatch(/private|topic-default|example|AKID|testsecret/)
+    return id as string
+  }
+  const original = await observe([404], { start: baseline, version: 'v1.0.0' })
+  expect(await observe([200])).not.toBe(original)
+
+})
+
+it('keeps paged slow logs partial even if individual rows are available', async () => {
+  cdbConfig(await serve({ Response: { TotalCount: 3, Items: [{ SqlText: 'select private', QueryTime: 1 }] } }))
+  expect(await observation(['cdb', '--env', 'prod', '--action', 'DescribeSlowLogData', '--params', slowLog()]))
+    .toMatchObject({ status: 'partial', samples: 1, start: 1762800000000, end: 1762803600000 })
+})
+
+it('does not mistake a series with no finite values for samples', async () => {
+  const url = await serve({ status: 'success', data: { resultType: 'vector', result: [{ value: [123, 'NaN'] }] } })
+  config('prod', [`PROM_URL=${url}`, 'PROM_USER=1250000000', `PROM_TOKEN=${PROM_TOKEN}`])
+  expect(await observation(['prom', '--env', 'prod', 'query', '--query', 'private']))
+    .toMatchObject({ status: 'empty', samples: 0, series: 1, time: expect.any(Number) })
+})
+
+it.each([['error', 'failed'], ['success', 'empty']])('records Grafana proxy %s and its window', async (status, expected) => {
+  grafanaConfig(await serve({ status, data: { resultType: 'matrix', result: [] } }))
+  expect(await observation(['grafana', '--env', 'prod', '/api/datasources/proxy/uid/prom_1/api/v1/query_range',
+    '--param', 'query=private', '--param', 'start=1762800000', '--param', 'end=1762803600'], status === 'error'))
+    .toMatchObject({ status: expected, start: 1762800000000, end: 1762803600000 })
+})
+
+it('keeps aggregate CLS rows distinct from the raw events they describe', async () => {
+  clsConfig(await serve({ Response: { ListOver: true, Analysis: true, AnalysisRecords: ['{"count":0}'] } }))
+  expect(await observation(['cls', '--env', 'prod', '--query', 'private']))
+    .toMatchObject({ status: 'partial', samples: 0, aggregateRows: 1 })
+})
+
+it('keeps the default silent and only nudges a worker once on an unchanged historical investigation', async () => {
+  const url = await serve({ Response: { RequestId: 'private', ListOver: true, Results: [] } })
+  clsConfig(url)
+  const worker = { DSH_SUPERAGENT_DIR: root, DSH_SUPERAGENT_TICKET: 'abcdef123456' }
+  const query = async (limit: number, purpose = 'investigate') => {
+    const result = await run(['cls', '--env', 'prod', '--query', 'private-query', '--from', '1762700000000',
+      '--to', '1762700060000', '--limit', String(limit), '--purpose', purpose], undefined, worker)
+    expect(result.code, result.stderr).toBe(0)
+    expect(result.stdout).not.toContain('private')
+    const payload = JSON.parse(result.stdout)
+    expect(payload.evidenceId).toMatch(/^ev-/)
+    return payload.nextCheck
+  }
+  for (let i = 0; i < 3; i++) expect(await query(20)).toBeUndefined()
+  config('prod', [`CLS_SECRET_ID=${SECRET_ID}`, `CLS_SECRET_KEY=${SECRET_KEY}`, 'CLS_REGION=ap-singapore',
+    'CLS_TOPIC_ID=topic-default', `CLS_ENDPOINT=${url}`, 'REPEAT_HINTS=1'])
+  expect(await query(21)).toBeUndefined()
+  expect(await query(21)).toBeUndefined()
+  expect(await query(21)).toContain('independent source')
+  expect(await query(21)).toBeUndefined()
+  expect(await query(21, 'release')).toBeUndefined()
+  expect(await query(21)).toBeUndefined()
+  expect(await query(21)).toBeUndefined()
+  expect(requests).toHaveLength(10)
+}, 20000)
+
+it('offers a Prometheus investigation hint without replacing a result and tolerates unreadable history', async () => {
+  const url = await serve(matrix)
+  config('prod', [`PROM_URL=${url}`, 'PROM_USER=1250000000', `PROM_TOKEN=${PROM_TOKEN}`, 'REPEAT_HINTS=1'])
+  const worker = { DSH_SUPERAGENT_DIR: root, DSH_SUPERAGENT_TICKET: 'abcdef123456' }
+  const query = async (q: string) => {
+    const result = await run(['prom', '--env', 'prod', 'range', '--query', q, '--from', '1762700000000',
+      '--to', '1762700060000', '--purpose', 'investigate'], undefined, worker)
+    expect(result.code, result.stderr).toBe(0)
+    const payload = JSON.parse(result.stdout)
+    expect(payload.result).toEqual(matrix.data.result)
+    return payload.nextCheck
+  }
+  for (const q of ['a', 'b', 'a', 'b', 'a']) expect(await query(q)).toBeUndefined()
+  expect(await query('b')).toContain('Three rounds')
+  writeFileSync(join(root, '.oncall-evidence', 'ev-' + 'a'.repeat(24)), '{}')
+  expect(await query('a')).toBeUndefined()
+  expect(requests).toHaveLength(7)
+}, 20000)
+async function observation(args: string[], failed = false) {
+  const result = await run(args, undefined, { DSH_SUPERAGENT_DIR: root, DSH_SUPERAGENT_TICKET: 'abcdef123456' })
+  expect(result.code, result.stderr).toBe(failed ? 1 : 0)
+  const output = JSON.parse(result.stdout)
+  const id = failed ? output.failureId : output.evidenceId
+  expect(id).toMatch(/^ev-[0-9a-f]{24}$/)
+  const raw = readFileSync(join(root, '.oncall-evidence', id), 'utf8')
+  expect(raw).not.toMatch(/private|testsecret|cdbro-test0001/)
+  return JSON.parse(raw)
+}
+
+it.each([[[], 0, 'empty'], [[null, 0, 1], 2, 'observed']] as const)('counts only numerical Monitor samples in %j', async (values, samples, status) => {
+  monitorConfig(await serve({ Response: { DataPoints: [{ Timestamps: values.map((_, i) => i), Values: values }] } }))
+  expect(await observation(['monitor', '--env', 'prod', '--action', 'GetMonitorData', '--params', monitorData()]))
+    .toMatchObject({ status, samples, start: Date.parse('2026-11-10T23:00:00Z'), end: Date.parse('2026-11-11T00:00:00Z') })
 })

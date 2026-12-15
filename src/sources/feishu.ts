@@ -20,6 +20,15 @@ const MembersSchema = z.looseObject({
   users: z.array(z.looseObject({ member_id: z.string(), name: z.string() })),
   has_more: z.boolean(), truncations: z.array(z.unknown()).optional(),
 })
+const incidentLabel = z.string().trim().regex(/^[\p{L}\p{N}][\p{L}\p{N}._/-]{0,95}$/u)
+  .refine(label => !/^(?:all|null|none|unknown|全部|未知)$/i.test(label), 'Use a specific label')
+const incidentRule = z.object({
+  policy: z.string().trim().min(1).max(240).regex(/^[^\r\n]+$/),
+  chatId: z.string().regex(/^oc_[a-zA-Z0-9]+$/),
+  botId: z.string().regex(/^(cli|ou)_[a-zA-Z0-9]+$/),
+  environment: incidentLabel, region: incidentLabel, service: incidentLabel,
+  dependency: incidentLabel.or(z.literal('')).optional(),
+}).strict()
 const FeishuConfigSchema = FeishuBotSchema.extend({
   readPageSize: z.number().int().min(1).max(50).default(20),
   linkTimeoutMs: z.number().int().min(1).max(90000).default(5000),
@@ -32,6 +41,8 @@ const FeishuConfigSchema = FeishuBotSchema.extend({
   repeatNoticeMinutes: z.number().int().min(0).max(1440).default(0),
   /** How long after a ticket starts its analysis answers a repeat of the alarm. */
   repeatWindowHours: z.number().int().min(1).max(48).default(6),
+  incidentRules: z.array(incidentRule).max(256).refine(rows =>
+    new Set(rows.map(row => JSON.stringify([row.chatId, row.botId, row.policy]))).size === rows.length, 'Duplicate incident rule').optional(),
   /** How far back a firing alarm's Eval sees tickets of the same alert rule on other objects; 0 shows none. */
   sameRuleHours: z.number().int().min(0).max(168).default(0),
 }).strict()
@@ -58,6 +69,17 @@ export const feishuKind: SourceKind<FeishuConfig> = {
       hint: { zh: '一条告警已有工单分析过、又再次触发时，回复它一条短消息，附上之前的结论和分析链接；同一告警在这段时间内最多回一条，其余的只加一个 ✅ 表情。0 表示不回也不加。', en: 'When an alarm a ticket already analysed fires again, reply to it with the earlier conclusion and a link to the analysis, at most once in this many minutes per alarm, and put a ✅ reaction on every such repeat. 0 sends neither.' } },
     { key: 'repeatWindowHours', type: 'number', advanced: true, min: 1, max: 48, label: { zh: '重复告警的判断时长 / 小时', en: 'Repeat alarm window / h' },
       hint: { zh: '工单建立后多久内，同一告警再次触发算作重复：开了重复提示时，宿主直接跳过这样的重复，不再交给评估。应与评估规则里的重复时长一致。', en: 'How long after a ticket starts a new firing of its alarm counts as a repeat: with repeat notices on, the host sets such a repeat aside without an Eval. Keep it equal to the repeat window in the Eval rules.' } },
+    { key: 'incidentRules', type: 'rows', advanced: true, label: { zh: '事故时间线的服务映射', en: 'Service mappings for incident timelines' },
+      hint: { zh: '按策略全名、群和机器人精确匹配。只补全时间线，不授权、不自动合并。告警字段冲突时排除。', en: 'Match the full rule, chat and bot. Timeline hints only. Conflicting alerts are excluded.' },
+      columns: [
+        { key: 'policy', type: 'text', label: { zh: '告警策略全名', en: 'Full alarm policy' } },
+        { key: 'service', type: 'text', label: { zh: '服务', en: 'Service' } },
+        { key: 'chatId', type: 'text', pattern: 'oc_[a-zA-Z0-9]+', label: { zh: '群 ID', en: 'Chat ID' } },
+        { key: 'botId', type: 'text', pattern: '(cli|ou)_[a-zA-Z0-9]+', label: { zh: '机器人 ID', en: 'Bot ID' } },
+        { key: 'environment', type: 'text', label: { zh: '环境', en: 'Environment' } },
+        { key: 'region', type: 'text', label: { zh: '区域', en: 'Region' } },
+        { key: 'dependency', type: 'text', optional: true, label: { zh: '上游服务（可选）', en: 'Upstream service (optional)' } },
+      ] },
     { key: 'sameRuleHours', type: 'number', advanced: true, min: 0, max: 168, label: { zh: '同一告警规则的回看时长 / 小时', en: 'Same alarm rule lookback / h' },
       hint: { zh: '评估一条正在触发的告警时，列出这段时间内同一告警规则（任意对象）建过的工单，最多 3 张，供规则判断是否为同一原因、挂到那张工单上复核。0 表示不列。', en: 'When an Eval assesses a firing alarm, list the tickets the same alarm rule started on any object within this many hours, at most three, so a rule can attach the alarm to one with the same cause for a recheck. 0 lists none.' } },
     { key: 'readPageSize', type: 'number', advanced: true, min: 1, max: 50, label: { zh: '每页消息数', en: 'Messages per page' }, hint: { zh: '智能体读取线程和群历史时，每页的消息数。', en: 'Messages per page when agents read Threads and chat history.' } },

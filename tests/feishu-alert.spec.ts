@@ -1,7 +1,8 @@
 /** Tests for the Feishu alert parser and the alert Thread a bot's alert notice joins. */
 import { describe, expect, it } from 'vitest'
-import { feishuTrigger, historyEvent, parseAlert, type FeishuAlert } from '../src/sources/feishu.ts'
+import { feishuKind, feishuTrigger, historyEvent, parseAlert, type FeishuAlert } from '../src/sources/feishu.ts'
 import { historyText, type HistoricalMessage } from '../src/sources/feishu-trigger.ts'
+import { incidentTimeline, INCIDENT_LIMIT } from '../src/sources/feishu-incident.ts'
 import { looksLikeAlert, sameRuleTickets, screenAlert } from '../src/sources/feishu-alert.ts'
 import { countAlert, UNPARSED_ALERTS } from '../src/sources/feishu-loops.ts'
 import type { Health, SourceContext } from '../src/sources/host.ts'
@@ -169,5 +170,61 @@ describe('countAlert', () => {
     }
     expect(reports).toEqual([])
     expect(looksLikeAlert('日报：今天一切正常')).toBe(false)
+  })
+})
+
+describe('read-only incident timeline', () => {
+  const ref = trigger(qpsFiring)
+  function signal(id: string, body: string, ago = 1, scope = '环境：prod\n地域：新加坡（ap-singapore）') {
+    const text = `🟥腾讯云可观测平台告警\n服务的Prometheus告警已触发\n告警策略: ${id}\n告警对象: ${body}\n${scope}`
+    return { ...ref, id, text, at: new Date(Date.parse(ref.at) - ago * 60_000).toISOString(), meta: { ...ref.meta, alert: parseAlert(text)! } }
+  }
+  const anchor = signal('current', 'service=checkout dependency=payments version=v3 model=pay/fast provider=bank', 0)
+  it('relates explicit upstream and downstream services, models, providers and versions, never just the time', () => {
+    const inputs = [signal('unrelated', 'service=other version=v3'), signal('up', 'service=payments', 2),
+      signal('down', 'service=frontend dependency=checkout', 3), signal('previous', 'service=checkout version=v2', 4),
+      signal('provider', '供应商 bank 流量突增', 5), signal('model', '模型 pay/fast 请求超时', 6)]
+    const result = incidentTimeline(anchor, inputs)
+    expect(result.events.map(event => [event.rule, event.matched])).toEqual([
+      ['model', ['model']], ['provider', ['provider']], ['previous', ['service', 'different_version']],
+      ['down', ['downstream']], ['up', ['upstream']], ['current', ['anchor']],
+    ])
+    expect(result.events.at(-1)).toMatchObject({ labels: { environment: 'prod', region: 'ap-singapore', model: 'pay/fast',
+      service: 'checkout', version: 'v3', dependency: 'payments', provider: 'bank' }, missingScope: [] })
+  })
+  it('excludes incompatible or missing scope, conflicting labels, other senders, humans and other chats, even with the same key', () => {
+    const same = signal('current', anchor.meta.alert.object)
+    const inputs = ['env=test\nregion=ap-singapore', 'env=prod\nregion=na-ashburn', '', 'env=prod',
+      'env=prod\nregion=ap-singapore\nenv=test', 'env=prod\nregion=*'].map((scope, index) => ({ ...signal('current', anchor.meta.alert.object, 1, scope), id: 'other-' + index }))
+    expect(inputs.every(input => input.meta.alert.key === anchor.meta.alert.key)).toBe(true)
+    expect(incidentTimeline(anchor, [...inputs, { ...same, id: 'human', human: true },
+      { ...same, id: 'bot', actor: { ...ref.actor, id: 'other' } }, { ...same, id: 'chat', meta: { ...same.meta, chatId: 'other' } },
+      signal('late', 'service=checkout', -1), signal('old', 'service=checkout', 361)]).events).toHaveLength(1)
+  })
+  it('fills sparse labels only for exact configured chat, sender and policy, rejecting conflicts and duplicate mappings', () => {
+    const chatId = ALERT_CHAT, botId = ref.actor.id
+    const scope = { chatId, botId, environment: 'prod', region: 'ap-singapore' }
+    const rules = [{ ...scope, policy: 'one', service: 'cart', dependency: 'store' }, { ...scope, policy: 'two', service: 'store' }]
+    const sparse = signal('one', 'unlabelled', 0, '')
+    const earlier = signal('two', 'unlabelled', 1, '')
+    const configured = feishuKind.schema.parse({ incidentRules: rules })
+    const timeline = incidentTimeline(sparse, [earlier], configured.incidentRules)
+    expect(timeline.events).toMatchObject([{ matched: ['upstream'], labels: { service: 'store' } },
+      { configured: ['environment', 'region', 'service', 'dependency'], missingScope: [] }])
+    for (const patch of [{ botId: 'cli_other' }, { chatId: 'oc_other' }, { policy: 'on' }]) {
+      expect(incidentTimeline(sparse, [earlier], [{ ...rules[0]!, ...patch }, rules[1]!]).events).toHaveLength(1)
+    }
+    expect(incidentTimeline(sparse, [signal('two', 'service=other', 1, '')], rules).events).toHaveLength(1)
+    expect(feishuKind.schema.safeParse({ incidentRules: [...rules, rules[0]] }).success).toBe(false)
+    expect(feishuKind.schema.safeParse({ incidentRules: [{ ...rules[0], region: '*' }] }).success).toBe(false)
+  })
+  it('keeps scope gaps explicit, preserves recovery, bounds history and never infers identity from a URL', () => {
+    const result = incidentTimeline(trigger(qpsRecovered), [trigger(qpsOngoing), ref])
+    expect(result.events.map(row => row.state)).toEqual(['firing', 'ongoing', 'recovered'])
+    expect(result.events[0]).toMatchObject({ missingScope: ['environment', 'region'], labels: { provider: 'provider-a' } })
+    expect(incidentTimeline(trigger(mysqlRecovered), []).events[0]?.labels.region).toBe('弗吉尼亚')
+    expect(incidentTimeline(trigger(clsRecovery), []).events[0]?.labels.region).toBe('ap-singapore')
+    const other = signal('other', 'outage', 2, '大盘：https://example.org/?var-provider=provider-a')
+    expect(incidentTimeline(ref, Array(INCIDENT_LIMIT + 1).fill(other))).toMatchObject({ truncated: true, events: [{ matched: ['anchor'] }] })
   })
 })

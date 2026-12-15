@@ -1,4 +1,6 @@
 /** Source status view: health, 24-hour trigger counts, and recently filtered or dropped messages per Source instance. */
+import { KV } from '../../kv.ts'
+import type { FeishuConfig } from '../../sources/feishu.ts'
 import { threadKey } from '../../core/index.ts'
 import type { Deployment } from '../../deployment.ts'
 import type { Health } from '../../sources/host.ts'
@@ -50,7 +52,12 @@ export function sourcesStatus(host: ViewHost, health: HealthMap, setup: SetupSta
   return sources.instances().map(instance => {
     const { health: parts, ...named } = sourceHealth(sources, instance, health)
     const problem = problemOf(instance.id, setup)
-    return { ...named, installed: instance.installed, enabled: instance.enabled, state: sourceState(instance, parts, setup), health: parts,
+    const groups = instance.kind === 'feishu' && instance.enabled ? (instance.config as FeishuConfig).chats?.map(({ chatId, name }) => {
+      const sync = store.get(KV.feishu.sync(chatId))
+      const lag = sync?.through ? Math.max(0, Math.floor((Date.now() - Date.parse(sync.through)) / 60_000)) : undefined
+      return { name: name || store.get(KV.sources.labels(instance.id))?.[chatId], lag, sync }
+    }) : undefined
+    return { ...groups?.length ? { groups } : {}, ...named, installed: instance.installed, enabled: instance.enabled, state: sourceState(instance, parts, setup), health: parts,
       ...problem ? { problem } : {}, stats: stats[instance.id] ?? { received: 0, filtered: 0, lastAt: '' }, filtered: filtered(instance.id),
       dropped: dropped.filter(item => item.channel.source === instance.id) }
   })

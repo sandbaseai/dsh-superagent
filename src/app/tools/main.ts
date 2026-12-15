@@ -4,7 +4,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { QUIET_REASONS, UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
-import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
+import { credentialText, IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
 import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
 import { MEMORY_KINDS, MEMORY_LIMITS, MemoryRefused, type Memory } from '../memory.ts'
@@ -231,6 +231,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         text: z.string().trim().min(1).refine(text => wordCount(text) <= IM_WORDS, `At most ${IM_WORDS} words`),
       }).strict(),
       execute: async args => {
+        if (credentialText(args.text)) throw new Error('Remove credentials before sharing a ticket note')
         host.engine.note(args.ticket_id, args.text)
         return routed(host, { reason: 'Noted for the worker', ticketId: args.ticket_id })
       },
@@ -281,6 +282,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         text: z.string().min(1).max(20000),
       }).strict(),
       execute: async args => {
+        if (credentialText(args.text) || credentialText(args.human_action ?? '')) throw new Error('Remove credentials before replying')
         const reply = host.engine.reply({ purpose: args.purpose, text: args.text, ...(args.trigger_id ? { triggerId: args.trigger_id } : {}),
           ...(args.ticket_id ? { ticketId: args.ticket_id } : {}), ...(args.human_action ? { question: args.human_action } : {}) })
         await host.sendReplies()

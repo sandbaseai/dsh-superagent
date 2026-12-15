@@ -36,6 +36,12 @@
 .dt-open-wrap { white-space: normal; }
 .dt-open:focus-visible::after { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
 .dt-row-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-caption); overflow-wrap: anywhere; }
+.dt-incident { font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+.dt-incident .dt-row + .dt-row { border-top: 1px solid var(--dsw-alias-border-l3); border-radius: 0; }
+.dt-investigation { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px; border: 1px solid var(--dsw-alias-border-l3); border-radius: 12px; overflow-wrap: anywhere; font-size: 13px; line-height: 20px; }
+.dt-investigation ul { margin: 2px 0 0; padding-inline-start: 18px; }
+.dt-receipt { padding-block: 6px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
+.dt-receipt + .dt-receipt { border-top: 1px solid var(--dsw-alias-border-l3); }
 .dt-row-quote { font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dt-clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 /* Transparent block borders preserve vertical spacing when line clamping clips padding. */
@@ -126,6 +132,10 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-row-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; }
 .dt-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .dt-rows-item { display: grid; grid-template-columns: repeat(var(--dt-columns), minmax(0, 1fr)) auto; gap: 8px; align-items: center; }
+.dt-rows-wide .dt-rows-item { grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); padding-block: 8px; }
+.dt-rows-wide .dt-rows-item + .dt-rows-item { border-top: 0.5px solid var(--dsw-alias-border-l3); }
+.dt-rows-wide .dt-rows-item > label { display: grid; gap: 4px; min-width: 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.dt-rows-wide .dt-rows-item > button { justify-self: end; align-self: end; }
 .dt-filter-gap { flex: 1; }
 .dt-page-head { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 .dt-page-head > .dt-btn { margin-left: -10px; }

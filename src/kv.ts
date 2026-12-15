@@ -60,6 +60,8 @@ export const KV = {
    * to last-seen timestamp; and per-polled-thread seen message IDs and initialization flag.
    */
   feishu: { chats: record<Record<string, boolean>>('feishu-chats'), history: family<string, [chat: string]>('feishu-history:'),
+    sync: family<{ through?: string; failed: boolean; total: number; pending: number; retries: number; oldest?: string }>('feishu-sync:'),
+    progress: family<Record<string, { since: string; attempted?: string; failed?: boolean }>>('feishu-progress:'),
     topics: family<Record<string, string>, [chat: string]>('feishu-history-threads:'),
     seen: family<string[], [thread: string]>('thread-seen:'), initialized: family<boolean, [thread: string]>('thread-initialized:'),
     /** When the last repeat notice went out under an alert Thread. */

@@ -26,3 +26,10 @@ export const fill = (template: string, values: Record<string, string>): string =
 /** Case-insensitive comparison for GitHub logins and repository names. */
 export const sameName = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase()
 export const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** High-signal credential patterns only. Keep these values out of agent handoffs even if a tool accidentally returned them. */
+export function credentialText(text: string): boolean {
+  return /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}|\b(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{16,}/i.test(text)
+    || /(?:api[_-]?key|password|access[_-]?token|secret[_-]?key)["']?\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{8,}/i.test(text)
+    || /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----/.test(text)
+}

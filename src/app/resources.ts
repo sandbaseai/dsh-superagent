@@ -5,6 +5,7 @@ import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../execu
 import { readGithub } from '../sources/github-read.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
 import { feishuRef } from '../sources/feishu.ts'
+import { admittedIncident } from './incident.ts'
 import { feishuTriggerId } from '../sources/feishu-trigger.ts'
 import { ASSIGNMENTS, INPUTS, assignmentLine, decisionCard, decisionDetails, inputLine, newestPage, preview, textPage, threadCard, ticketCard,
   ticketDetails, triggerCard, type TicketThread } from './cards.ts'
@@ -23,6 +24,7 @@ import type { TextCache } from './cache.ts'
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 export const RESOURCES: readonly { name: string; holds: string; executor?: true }[] = [
   { name: 'tickets', holds: 'ticket cards, newest first; a card\'s state is person/review after a ready report, person/blocked or person/failed after those reports, person/answer with a question, person/delivery when an input could not reach the worker, working or working/queued while it works, idle once the worker ended its turn without a report, else how the ticket ended' },
+  { name: 'incident/<trigger-id>', holds: 'Feishu alert timeline with shared labels, not proof of cause' },
   { name: 'triggers', holds: 'trigger cards with where each went, newest first' },
   { name: 'threads', holds: 'subscribed threads, newest activity first, with their labels, tickets, current assessment and polling errors' },
   { name: 'thread/<key>', holds: 'one thread: its label and link, its tickets and latest decisions, and its triggers, newest first', executor: true },
@@ -120,6 +122,14 @@ const ROUTES: readonly Route[] = [
     const host = main(read), tickets = host.store.tickets.list()
     const card = (ticket: Ticket) => ({ ...ticketCard(ticket), ...host.sessions.modelRetry(runningAssignment(ticket) && workerSessionId(ticket.id)) })
     return list(read, (offset, count) => tickets.slice(offset, offset + count).map(card))
+  }],
+  ['incident/', read => {
+    const host = main(read)
+    const anchor = trigger(host, read.rest)
+    const result = admittedIncident(host.store, anchor)
+    if (!result) throw new Error('Expected an admitted alert from a listed Feishu bot')
+    const { events, ...timeline } = result
+    return { ...timeline, ...list(read, (offset, count) => events.slice(offset, offset + count)) }
   }],
   ['triggers', read => {
     const { store } = main(read)
@@ -259,6 +269,11 @@ const ROUTES: readonly Route[] = [
         : newestPage(ticket.inputs, read.offset, size, input => inputLine(ticket, input, !!ticketId), resource)
       return { items, next_offset: next_offset ?? null }
     }
+    const reportPage = (report: ReturnType<typeof latestReport>) => ({
+      ...text(read, report?.summary ?? ''),
+      ...report?.assessment ? { assessment: report.assessment } : {},
+      ...report?.evidence ? { evidence: report.evidence } : {},
+    })
     let body: string
     if (section === 'input' && part) {
       // Render the input on demand with its resolved source link, matching either its short key or full input ID.
@@ -276,10 +291,10 @@ const ROUTES: readonly Route[] = [
     } else if (section === 'report' && part) {
       const report = ticket.assignments.find(item => item.id === part)?.report
       if (!report) throw new Error('Unknown assignment report')
-      body = report.summary
+      return reportPage(report)
     } else if (part !== undefined) throw new Error('Unknown context resource')
     else if (section === 'assignment') body = ticket.execution?.assignment ?? ''
-    else if (section === 'result') body = latestReport(ticket)?.summary ?? ''
+    else if (section === 'result') return reportPage(latestReport(ticket))
     else if (section === 'transcript') {
       body = (await transcript(host, id)).flatMap((event, index) => {
         const entry = transcriptEntry(event)

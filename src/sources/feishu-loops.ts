@@ -175,18 +175,23 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<vo
     const chats = { ...Object.fromEntries(config.chats.map(chat => [chat.chatId, false])), ...Object.fromEntries(known) }
     const errors: string[] = []
     const tally = { skipped: 0 }
-    for (const [chatId, direct] of Object.entries(chats)) {
-      if (signal.aborted) break
-      const started = new Date().toISOString()
-      const cursorKey = KV.feishu.history(chatId)
-      const since = ctx.state.get(cursorKey)
-      if (since === undefined) { ctx.state.set(cursorKey, started); continue }
-      try {
-        await backfillChat(ctx, chatId, direct, since, started, signal, tally)
-        if (!signal.aborted) ctx.state.set(cursorKey, historyCursorAt(started))
-      } catch (error) { if (!signal.aborted) errors.push(`${chatId}: ${String(error)}`) }
+    const queue = Object.entries(chats)
+    // Two bounded consumers let a quiet group advance even while another waits on the CLI.
+    const recover = async () => {
+      while (queue.length && !signal.aborted) {
+        const [chatId, direct] = queue.shift()!
+        const started = new Date().toISOString()
+        const cursorKey = KV.feishu.history(chatId)
+        const since = ctx.state.get(cursorKey)
+        if (since === undefined) { ctx.state.set(cursorKey, started); continue }
+        try {
+          await backfillChat(ctx, chatId, direct, since, started, signal, tally)
+        } catch (error) {
+          if (!signal.aborted) errors.push(chatId + ': ' + (/rate limited/i.test(String(error)) ? 'Error: rate limited' : 'history incomplete'))
+        }
+      }
     }
-    await pollThreads(ctx, signal, tally)
+    await Promise.all([recover(), recover(), pollThreads(ctx, signal, tally)])
     const skipped = tally.skipped ? `; ${tally.skipped} unreadable messages skipped` : ''
     if (!signal.aborted) ctx.report('history', errors.length
       ? { state: 'error', detail: errors.join('\n') }
@@ -194,22 +199,24 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<vo
     await delay(60_000, undefined, { signal }).catch(() => {})
   }
 }
-/**
- * Backfills chat messages and active topic replies between `since` and `until` before the caller advances the chat cursor.
- * Topics are stored as `{ id: lastSeenAt }`, and unsubscribed topics older than the polling horizon are pruned.
- */
+// Keep the legacy cursor at the oldest covered window for safe rollback.
+const TOPIC_BATCH = 32
 export async function backfillChat(ctx: SourceContext, chatId: string, direct: boolean, since: string, until: string,
   signal: AbortSignal, tally: Tally = { skipped: 0 }): Promise<void> {
   const commands = ctx.commands.withSignal(signal)
   const topicsKey = KV.feishu.topics(chatId)
   const topics = { ...ctx.state.get(topicsKey) }
-  const scan = async (kind: 'chat' | 'thread', id: string): Promise<void> => {
+  const syncKey = KV.feishu.sync(chatId)
+  const previous = ctx.state.get(syncKey)
+  const progressKey = KV.feishu.progress(chatId)
+  const progress = ctx.state.get(progressKey) ?? {}
+  const scan = async (kind: 'chat' | 'thread', id: string, from: string): Promise<void> => {
     let page: string | undefined
     const pages = new Set<string>()
     do {
       if (signal.aborted) throw signal.reason
       const seconds = (time: string) => String(Math.floor(Date.parse(time) / 1000))
-      const parameters = { container_id_type: kind, container_id: id, start_time: seconds(since), end_time: seconds(until),
+      const parameters = { container_id_type: kind, container_id: id, start_time: seconds(from), end_time: seconds(until),
         sort_type: 'ByCreateTimeAsc', page_size: 50, ...(page ? { page_token: page } : {}) }
       const request = ['api', 'GET', '/open-apis/im/v1/messages', '--params', JSON.stringify(parameters)]
       const result = HistoryPageSchema.parse(await commands.lark(request))
@@ -228,16 +235,66 @@ export async function backfillChat(ctx: SourceContext, chatId: string, direct: b
       if (page) pages.add(page)
     } while (page)
   }
-  await scan('chat', chatId)
+  const from = previous?.through ? historyCursorAt(previous.through) : since
+  try {
+    await scan('chat', chatId, from)
+    signal.throwIfAborted()
+  } catch (error) {
+    if (!signal.aborted) ctx.state.set(syncKey, { total: Object.keys(topics).length, pending: Object.keys(topics).length,
+      retries: 0, ...previous, failed: true })
+    throw error
+  }
   // A quiet topic is forgotten unless a subscribed Thread that is still polled follows it.
   const followed = new Set(ctx.threads.subscribed(SOURCE).filter(thread => polled(ctx, thread))
     .map(thread => String(thread.meta.threadId ?? ctx.triggers.latest(thread.key)?.meta.threadId ?? '')))
   for (const [id, seen] of Object.entries(topics)) {
-    if (!followed.has(id) && Date.parse(until) - Date.parse(seen) >= POLL_HORIZON_MS) delete topics[id]
+    const last = progress[id]
+    const expiry = Date.parse(seen) + POLL_HORIZON_MS
+    if (!followed.has(id) && Date.parse(until) >= expiry && !last?.failed
+      && (last ? last.attempted && last.attempted === previous?.through || Date.parse(last.since) >= expiry : Date.parse(since) >= expiry)) {
+      delete topics[id]
+      delete progress[id]
+    } else progress[id] ??= { since: from }
   }
-  ctx.state.set(topicsKey, topics)
-  for (const id of Object.keys(topics)) await scan('thread', id)
-  ctx.state.set(topicsKey, topics)
+  const ids = Object.keys(topics)
+  const next = historyCursorAt(until)
+  const save = () => {
+    let oldest = next, pending = 0, retries = 0
+    for (const id of ids) {
+      const item = progress[id]!
+      if (item.since < oldest) oldest = item.since
+      if (item.since < next || item.failed) pending++
+      if (item.failed) retries++
+    }
+    ctx.state.set(topicsKey, topics)
+    ctx.state.set(progressKey, progress)
+    ctx.state.set(syncKey, { through: until, failed: false, total: ids.length, pending, retries, oldest })
+    ctx.state.set(KV.feishu.history(chatId), oldest)
+    return retries
+  }
+  save()
+  // Rotate by attempt time, including failures. Reserve one retry without starving untouched topics.
+  ids.sort((a, b) => (progress[a]!.attempted ?? '').localeCompare(progress[b]!.attempted ?? ''))
+  const retry = ids.find(id => progress[id]!.failed)
+  const batch = retry ? [...ids.filter(id => id !== retry).slice(0, TOPIC_BATCH - 1), retry] : ids
+  const deadline = Date.now() + 25_000
+  let firstError: unknown
+  for (const id of batch.slice(0, TOPIC_BATCH)) {
+    if (Date.now() >= deadline) break
+    const item = progress[id]!
+    try {
+      await scan('thread', id, item.since)
+      signal.throwIfAborted()
+      progress[id] = { since: next, attempted: until }
+    } catch (error) {
+      signal.throwIfAborted()
+      progress[id] = { since: item.since, attempted: until, failed: true }
+      firstError ??= error
+      if (/rate limit|429/i.test(String(error))) break
+    }
+  }
+  signal.throwIfAborted()
+  if (save()) throw firstError ?? new Error('Feishu topic retries pending')
 }
 
 /** Resolves the retained source message reference for polling a subscribed thread. */

@@ -92,3 +92,26 @@ it('compares separate weeks, refuses sparse billing and scores only independentl
     expect(() => run(path)).toThrow()
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
+
+it('splits worker usage once across assignments, labels late answers and withholds incomplete totals', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rounds-'))
+  try {
+    const path = join(root, 'source.sqlite'), db = new DatabaseSync(path)
+    db.exec('create table ticket(id text primary key, value text)')
+    const time = Date.parse(start), iso = (n: number) => new Date(time + n).toISOString()
+    const assignments = [[0, 10], [20, 40], [30, 50]].map(([a, b]) => ({ startedAt: iso(a!), endedAt: iso(b!) }))
+    db.prepare('insert into ticket values(?,?)').run('private', JSON.stringify({ ended: { at: end }, assignments }))
+    db.close()
+    const folder = join(root, 'day', 'worker-private')
+    mkdirSync(folder, { recursive: true })
+    const answer = (n: number) => ({ type: 'assistant/message', time: time + n, data: { turn: 1, usage: { inputTokens: n, outputTokens: 1 } } })
+    const call = { time: time + 2, type: 'tool/call', data: { name: 'bash', arguments: '{"command":"dsh-oncall cls --query private"}' } }
+    const events = [answer(1), call, call, answer(10), answer(20), answer(35), { ...answer(45), data: {} }, answer(51)]
+    writeFileSync(join(folder, 'session.zstd'), zstdCompressSync(Buffer.from(events.map(e => JSON.stringify(e)).join('\n'))))
+    const out = execFileSync('python3', ['-I', 'scripts/oncall-rounds', path, root], { encoding: 'utf8' })
+    expect(out).not.toContain('private')
+    expect(JSON.parse(out)).toMatchObject([{ tokens: null, rounds: [
+      { input: 11, output: 2, repeatedCalls: 1, tailMessages: 1, tailTokens: 11 }, { input: 20 }, { input: null, missing: 1 },
+    ], unattributed: { input: 86, messages: 2 } }])
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})

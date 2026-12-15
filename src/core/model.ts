@@ -224,7 +224,15 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string }
+  report?: {
+    state: ReportState; summary: string; at: string
+    evidence?: { id: string; env: string; tool: string; at: number; partial: boolean }[]
+    assessment?: {
+      confidence: 'high' | 'medium' | 'low' | 'unconfirmed'
+      facts: { claim: string; id: string }[]
+      inferences: string[]; unknown: string[]; unchecked: string[]
+    }
+  }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**

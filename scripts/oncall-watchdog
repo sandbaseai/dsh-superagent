@@ -20,6 +20,7 @@ post failed, 2 for a bad argument.
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -128,10 +129,80 @@ def post(lark, chat, text):
         raise RuntimeError(f'lark-cli send exited {result.returncode}: {(result.stderr or result.stdout).strip()[-300:]}')
 
 
+def inspect_receipts(directory, hint_for=None):
+    """Offline only. Count consecutive identical historical reads, excluding moving windows and slow retries."""
+    folder = directory / '.oncall-evidence'
+    if folder.is_symlink() or not folder.is_dir():
+        raise Invalid('expected a worker directory containing .oncall-evidence')
+    rows = []
+    for index, path in enumerate(folder.iterdir()):
+        if hint_for and index >= 256:
+            raise Invalid('too many receipts for inline inspection')
+        if not re.fullmatch('ev-[a-f0-9]{24}', path.name):
+            continue
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+            raise Invalid('invalid receipt file')
+        raw = path.read_bytes()
+        if 'ev-' + hashlib.sha256(raw).hexdigest()[:24] != path.name:
+            raise Invalid('invalid receipt digest')
+        item = json.loads(raw)
+        if not isinstance(item, dict) or type(item.get('at')) is not int:
+            raise Invalid('invalid receipt time')
+        rows.append((item['at'], path.name, item))
+    if hint_for and (not rows or max(rows)[1] != hint_for):
+        return False
+    # Compare three complete rounds of one to four reads. Each position must have
+    # the same historical window, arguments and returned evidence in every round.
+    history, findings, cycles = [], [], []
+    last, scope, active = 0, None, None
+    for at, identifier, row in sorted(rows):
+        start, end = row.get('start'), row.get('end')
+        tool = row.get('tool')
+        fields = ('ticket', 'env', 'queryHash', 'resultHash') + (('topicHash',) if tool == 'cls' else ())
+        purpose = row.get('purpose', 'unspecified')
+        if (tool not in ('cls', 'prom') or row.get('truncated') is not False or purpose not in ('unspecified', 'investigate')
+                or (hint_for and (purpose != 'investigate' or row.get('complete') is not True or not row.get('requestHash')))
+                or row.get('status', 'observed') not in ('observed', 'empty')
+                or row.get('failed') or row.get('complete', tool == 'prom') is not True
+                or not all(isinstance(row.get(k), str) and row[k] for k in fields)
+                or type(start) is not int or type(end) is not int or not 0 < start < end <= at - 60000):
+            history.clear()
+            active = None
+            continue
+        current = (row['ticket'], row['env'])
+        if current != scope or not 0 < at - last <= 30000:
+            history.clear()
+            active = None
+        last, scope = at, current
+        key = (tool, start, end, row.get('requestHash'), *(row[k] for k in fields))
+        history = history[-11:] + [key]
+        if active and active['pattern'][active['item']['reads'] % len(active['pattern'])] == key:
+            active['item']['reads'] += 1
+            continue
+        active = None
+        for width in range(1, len(history) // 3 + 1):
+            pattern = history[-width:]
+            if history[-3 * width:] != pattern * 3:
+                continue
+            if width == 1:
+                item = {'tool': tool, 'third': identifier, 'reads': 3}
+                findings.append(item)
+            else:
+                item = {'tools': [part[0] for part in pattern], 'thirdRoundEnd': identifier, 'reads': width * 3}
+                cycles.append(item)
+            active = {'pattern': pattern, 'item': item}
+            break
+    if hint_for:
+        return any(item['third'] == hint_for for item in findings) or any(item['thirdRoundEnd'] == hint_for for item in cycles)
+    return {'receipts': len(rows), 'repeated': findings, 'cycles': cycles}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--url', default=os.environ.get('DSH_SUPERAGENT_URL') or 'http://127.0.0.1:3082')
-    parser.add_argument('--chat', required=True, help='the Feishu chat id to post to')
+    parser.add_argument('--inspect-worker', type=Path, help='only inspect local receipts, with no network, stop or notification')
+    parser.add_argument('--hint-for', help='with --inspect-worker only, whether this latest investigation receipt first reached three rounds')
+    parser.add_argument('--chat', default='', help='the Feishu chat id to post to')
     parser.add_argument('--lark-cli', default='lark-bot', help='a lark-cli that may act only as the bot')
     parser.add_argument('--panel-url', default='', help='the panel address people open, linked from each line')
     parser.add_argument('--warn-minutes', type=float, default=15)
@@ -140,6 +211,15 @@ def main():
     parser.add_argument('--state', type=Path, default=Path.home() / '.local' / 'state' / 'oncall-watchdog.json')
     parser.add_argument('--dry-run', action='store_true', help='print what it would post and stop; change nothing')
     args = parser.parse_args()
+    if args.hint_for is not None and (not args.inspect_worker or not re.fullmatch('ev-[a-f0-9]{24}', args.hint_for)):
+        parser.error('--hint-for needs --inspect-worker and a valid receipt id')
+    if args.inspect_worker:
+        try:
+            print(json.dumps(inspect_receipts(args.inspect_worker, args.hint_for)))
+            return 0
+        except (OSError, ValueError, Invalid, RecursionError):
+            print('oncall-watchdog: unreadable or invalid local evidence', file=sys.stderr)
+            return 2
     try:
         if not re.fullmatch(r'oc_[A-Za-z0-9]+', args.chat):
             raise Invalid('--chat must be a Feishu chat id (oc_...)')
