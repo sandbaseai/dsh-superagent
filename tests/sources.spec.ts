@@ -1277,6 +1277,35 @@ describe('feishu event consumer', () => {
     expect(off.chats).toEqual(['oc_a', 'oc_b'])
     expect(off.cursors.oc_dm).toBe(hour)
   }, 20_000)
+  it('finishes chat recovery while a subscribed thread read is still pending', async () => {
+    const { ctx, health, store } = consumerSource(cli('ready'), { chats: [{ chatId: 'oc_a', listen: 'all' }] })
+    const since = new Date(Date.now() - 3_600_000).toISOString()
+    store.set(KV.feishu.history('oc_a'), since)
+    store.threads.save({ key: 'feishu:oc_a:om_root', ref: { source: 'feishu', id: 'oc_a:om_root' },
+      createdAt: since, subscriptions: ['ticket'], correlated: [], pending: [],
+      meta: { chatId: 'oc_a', messageId: 'om_root', sourceTriggerId: 'source' } })
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    let polling = false
+    const lark = vi.spyOn(Commands.prototype, 'lark').mockImplementation(async args => {
+      if (args[1] === '+messages-mget' || args[2] === '/open-apis/im/v1/messages/mget') {
+        polling = true
+        await blocked
+      }
+      return { has_more: false, items: [], messages: [] }
+    })
+    const running = runFeishu(ctx, controller.signal)
+    try {
+      await vi.waitFor(() => expect(polling && health.history?.state).toBe('ready'), { timeout: 2000 })
+      expect(store.get(KV.feishu.history('oc_a'))).not.toBe(since)
+    } finally {
+      controller.abort()
+      release()
+      await running
+      lark.mockRestore()
+      store.close()
+    }
+  })
   it('reads again the last ten minutes of history, so a message the API lists late is not skipped', async () => {
     const { ctx, health, store } = consumerSource(cli('ready'), { chats: [{ chatId: 'oc_a', listen: 'all' }] })
     const hour = new Date(Date.now() - 3_600_000).toISOString()

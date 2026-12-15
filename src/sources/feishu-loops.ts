@@ -24,8 +24,11 @@ export const HISTORY_OVERLAP_MS = 10 * 60_000
 const historyCursorAt = (started: string): string => new Date(Date.parse(started) - HISTORY_OVERLAP_MS).toISOString()
 import type { FeishuConfig } from './feishu.ts'
 
-export const runFeishu = (ctx: SourceContext, signal: AbortSignal): Promise<unknown> =>
-  Promise.allSettled([watch, backfillLoop, chatNamesLoop].map(loop => loop(ctx, signal)))
+export const runFeishu = (ctx: SourceContext, signal: AbortSignal): Promise<unknown> => {
+  const tally = { skipped: 0 }
+  return Promise.allSettled([watch(ctx, signal), backfillLoop(ctx, signal, tally),
+    subscriptionLoop(ctx, signal, tally), chatNamesLoop(ctx, signal)])
+}
 const enabled = (ctx: SourceContext): FeishuConfig | undefined => ctx.config<FeishuConfig>(SOURCE)
 const bot = (ctx: SourceContext): FeishuBot => {
   const resolved = ctx.deployment.feishu
@@ -159,7 +162,16 @@ async function chatNamesLoop(ctx: SourceContext, signal: AbortSignal): Promise<v
     await delay(60_000, undefined, { signal }).catch(() => {})
   }
 }
-async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<void> {
+// A full sweep of subscribed threads can take much longer than a bounded chat recovery round.
+async function subscriptionLoop(ctx: SourceContext, signal: AbortSignal, tally: Tally): Promise<void> {
+  await ctx.ready
+  if (!available(ctx)) return
+  while (!signal.aborted) {
+    if (enabled(ctx)) await pollThreads(ctx, signal, tally)
+    await delay(60_000, undefined, { signal }).catch(() => {})
+  }
+}
+async function backfillLoop(ctx: SourceContext, signal: AbortSignal, tally: Tally): Promise<void> {
   await ctx.ready
   if (!available(ctx)) { ctx.report('history', health('paused', 'feishuBotMissing')); return }
   if (!unparsedAlerts.get(ctx)) ctx.report('alerts', health('ready', 'alertsParsed'))
@@ -174,7 +186,6 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<vo
     const known = Object.entries(seen).filter(([, direct]) => direct && config.directMessages)
     const chats = { ...Object.fromEntries(config.chats.map(chat => [chat.chatId, false])), ...Object.fromEntries(known) }
     const errors: string[] = []
-    const tally = { skipped: 0 }
     const queue = Object.entries(chats)
     // Two bounded consumers let a quiet group advance even while another waits on the CLI.
     const recover = async () => {
@@ -191,8 +202,9 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<vo
         }
       }
     }
-    await Promise.all([recover(), recover(), pollThreads(ctx, signal, tally)])
+    await Promise.all([recover(), recover()])
     const skipped = tally.skipped ? `; ${tally.skipped} unreadable messages skipped` : ''
+    if (!errors.length) tally.skipped = 0
     if (!signal.aborted) ctx.report('history', errors.length
       ? { state: 'error', detail: errors.join('\n') }
       : { state: 'ready', detail: `Configured groups and known direct chats recovered${skipped}`, at: new Date().toISOString() })
