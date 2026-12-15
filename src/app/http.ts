@@ -30,6 +30,7 @@ import { overview } from './views/overview.ts'
 import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
+import { ticketIncident } from './incident.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 
 export interface HttpHost {
@@ -210,6 +211,11 @@ function routes(runtime: HttpHost): Routes {
     'GET tickets': ({ query }) => {
       const { state, offset, limit } = TicketsQuery.parse(query)
       return ticketList(views(runtime), state, offset, limit)
+    },
+    'GET tickets/:id/incident': ({ params }) => {
+      const current = store.tickets.get(params.id)
+      if (!current) throw new RouteError(404, 'Ticket not found')
+      return ticketIncident(store, current)
     },
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },

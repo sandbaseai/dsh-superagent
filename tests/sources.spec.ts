@@ -353,6 +353,32 @@ describe('feishu source', () => {
     expect(lark.mock.calls.filter(([args]) => args[1] === '+threads-messages-list')).toHaveLength(1)
     h.store.close()
   })
+  it('rotates 2742 topics and retries failed windows independently of chat progress and quiet groups', async () => {
+    const h = host()
+    const iso = (minute: number) => new Date(Date.UTC(2026, 8, 1, 0, minute)).toISOString()
+    const signal = new AbortController().signal
+    h.store.set(KV.feishu.topics('oc_team'), Object.fromEntries(Array.from({ length: 2742 }, (_, i) => ['omt_' + i, iso(0)])))
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    const reads: [string, number][] = []
+    vi.spyOn(h.commands, 'lark').mockImplementation(async args => {
+      const params = JSON.parse(args.at(-1)!)
+      reads.push([params.container_id, Number(params.start_time) * 1000])
+      if (params.container_id === 'omt_0' && reads.length === 2) throw new Error('timeout')
+      return { has_more: false, items: [] }
+    })
+    await expect(backfillChat(h, 'oc_team', false, iso(0), iso(60), signal)).rejects.toThrow('timeout')
+    expect(reads).toHaveLength(33)
+    expect(h.store.get(KV.feishu.history('oc_team'))).toBe(iso(0))
+    expect(h.store.get(KV.feishu.sync('oc_team'))).toMatchObject({ through: iso(60), retries: 1, pending: 2711 })
+    await backfillChat(h, 'oc_empty', false, iso(0), iso(60), signal)
+    expect(h.store.get(KV.feishu.history('oc_empty'))).toBe(iso(50))
+    await backfillChat(h, 'oc_team', false, iso(0), iso(61), signal)
+    expect(reads[34]).toEqual(['oc_team', Date.parse(iso(50))])
+    expect(reads[35]).toEqual(['omt_32', Date.parse(iso(0))])
+    expect(reads.at(-1)).toEqual(['omt_0', Date.parse(iso(0))])
+    expect(h.store.get(KV.feishu.sync('oc_team'))?.retries).toBe(0)
+    h.store.close()
+  })
   it('recovers the topics of a chat while they had a message in the last two weeks, and forgets quieter ones', async () => {
     const h = host()
     const day = 24 * 3600_000
@@ -1155,7 +1181,7 @@ describe('feishu event consumer', () => {
     const path = join(dir, 'lark-bot')
     writeFileSync(path, `#!/bin/sh
   [ "$1" = event ] || { echo '{"ok":true,"data":{}}'; exit 0; }
-  n=$(cat '${dir}/runs' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '${dir}/runs'; echo $$ > '${dir}/pid'
+  n=$(cat '${dir}/runs' 2>/dev/null || echo 0); n=$((n + 1)); echo $$ > '${dir}/pid'; echo $n > '${dir}/runs'
   case ${mode} in
     never) exec sleep 60 ;;
     warn) echo '[event] ready' >&2; echo 'WARN the connection was reset' >&2; exec sleep 60 ;;

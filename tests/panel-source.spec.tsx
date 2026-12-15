@@ -284,3 +284,20 @@ it('reads the settings again as soon as dsh-superagent answers after a save rest
   expect(field('智能体的 GitHub CLI').matches(':disabled')).toBe(false)
   expect(field<HTMLInputElement>('智能体的 GitHub CLI').value).toBe('/opt/bin/gh-agent')
 })
+
+it('saves optional incident mappings in advanced Feishu settings without changing chat admission', async () => {
+  await mount()
+  await click(zh['tab.source'])
+  await click(find(zh['tab.settings'], '.dt-status-head button'))
+  const form = all('.dt-card')[0]!
+  await click([...form.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes('高级'))!)
+  const group = [...form.querySelectorAll('.dt-field')].find(el => el.textContent?.includes('事故时间线的服务映射'))!
+  await click([...group.querySelectorAll('button')].find(button => button.textContent === zh.addRow)!)
+  const fields = [...form.querySelectorAll<HTMLInputElement>('.dt-rows-wide input')]
+  expect(fields.map(input => input.getAttribute('aria-label'))).toEqual(['告警策略全名', '服务', '群 ID', '机器人 ID', '环境', '区域', '上游服务（可选）'])
+  const mapping = { policy: 'api/HighLatency', service: 'api', chatId: 'oc_team', botId: 'cli_alarms', environment: 'test', region: 'east', dependency: 'store' }
+  for (const [index, value] of Object.values(mapping).entries()) await type(fields[index]!, value)
+  await act(async () => { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
+  await settle()
+  expect(server.settings.sources.feishu!.config).toMatchObject({ incidentRules: [mapping], chats: [{ chatId: 'oc_team', listen: 'mentions' }] })
+})

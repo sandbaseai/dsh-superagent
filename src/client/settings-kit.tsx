@@ -178,6 +178,7 @@ function RowsField({ field, value, saved, onChange, labels, refreshLabels }: {
     } catch (failure) { notify(t('labelsFailed', { error: errorText(failure) })) }
   })
   const label = localized(t, field.label), hint = localized(t, field.hint)
+  const wide = field.columns.length > 4
   const rows = Array.isArray(value) ? value as Row[] : []
   const set = (index: number, row: Row) => onChange(rows.map((item, position) => position === index ? row : item))
   const key = field.columns[0]!
@@ -192,7 +193,7 @@ function RowsField({ field, value, saved, onChange, labels, refreshLabels }: {
   const rowName = (row: Row) => (named && row[named.key]) || labels[row[key.key] ?? ''] || row[key.key] || ''
   const cell = (row: Row, index: number, column: Column) => {
     const id = row[key.key] ?? '', change = (next: string) => set(index, { ...row, [column.key]: next })
-    if (column === key && (savedKeys.has(id) || (!choose && labels[id]))) {
+    if (!wide && column === key && (savedKeys.has(id) || (!choose && labels[id]))) {
       return <span key={column.key} className={labels[id] ? 'dt-row-label' : 'dt-row-label dt-mono'} title={id}>{labels[id] ?? id}</span>
     }
     if (column === key && choose) {
@@ -228,9 +229,11 @@ function RowsField({ field, value, saved, onChange, labels, refreshLabels }: {
       onClick={() => setOpen(!open)}>
       {open ? t('collapse') : rows.map(rowName).join(t('listSeparator'))}
     </button>}
-    {(rows.length <= ROWS_SHOWN || open) && <ul className="dt-rows"
+    {(rows.length <= ROWS_SHOWN || open) && <ul className={wide ? 'dt-rows dt-rows-wide' : 'dt-rows'}
       style={{ ['--dt-columns' as string]: field.columns.length }}>{rows.map((row, index) => <li key={index} className="dt-rows-item">
-      {field.columns.map(column => cell(row, index, column))}
+      {field.columns.map(column => wide
+        ? <label key={column.key}>{localized(t, column.label)}{cell(row, index, column)}</label>
+        : cell(row, index, column))}
       <Button variant="ghost" size="sm" icon={<Icon name="trash" />} aria-label={t('removeRow', { name: labels[row[key.key] ?? '']
         || row[key.key] || label })}
         onClick={() => onChange(rows.filter((_, position) => position !== index))} />

@@ -1,7 +1,12 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
+import { createHash } from 'node:crypto'
+import { lstatSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { z } from 'zod'
 import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
-import { IM_WORDS } from '../../infra/text.ts'
+import { credentialText, IM_WORDS } from '../../infra/text.ts'
+import { alertEnvironment } from '../../sources/feishu-incident.ts'
+import { feishuKind } from '../../sources/feishu.ts'
 import { claimPull, readPull } from '../../sources/github-pull.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
@@ -24,21 +29,63 @@ export interface ExecutorToolsHost {
   sendReplies(): Promise<void>
 }
 
+const citation = z.object({ id: z.string().regex(/^ev-[a-f0-9]{24}$/), env: z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/) }).strict()
+const statement = z.string().trim().min(1).max(300).regex(/^(?![\s\S]*ev-[a-f0-9]{24})/i)
+const statements = z.array(statement).max(6)
+const assessmentSchema = z.object({
+  confidence: z.enum(['high', 'medium', 'low', 'unconfirmed']),
+  facts: z.array(z.object({ claim: statement, id: citation.shape.id }).strict()).max(12),
+  inferences: statements, unknown: statements, unchecked: statements,
+}).strict().optional()
+const receipt = z.object({
+  ticket: z.string(), env: z.string(), tool: z.enum(['check', 'cls', 'prom', 'kube', 'monitor', 'cdb', 'db', 'grafana']),
+  queryHash: z.string().regex(/^[a-f0-9]{64}$/), resultHash: z.string().regex(/^[a-f0-9]{64}$/), at: z.number().int().positive(),
+  status: z.enum(['observed', 'partial', 'empty', 'unknown']).optional(),
+  truncated: z.boolean(), failed: z.literal(false).optional(), complete: z.boolean().optional(),
+  samples: z.number().int().nonnegative().nullish(), series: z.number().int().nonnegative().optional(), rows: z.number().int().nonnegative().optional(),
+})
+
+/** Resolve bounded, content-addressed references before changing ticket state. Never relay raw results or local paths. */
+function observations(ticket: Ticket, citations: z.infer<typeof citation>[]) {
+  if (new Set(citations.map(c => c.env)).size > 1 || new Set(citations.map(c => c.id)).size !== citations.length)
+    throw new Error('Use distinct evidence references from one environment.')
+  return citations.map(({ id, env }) => {
+    try {
+      const folder = join(ticket.execution!.directory, '.oncall-evidence'), path = join(folder, id)
+      if (!lstatSync(folder).isDirectory()) throw new Error()
+      const stat = lstatSync(path)
+      if (!stat.isFile() || stat.size > 65536) throw new Error()
+      const bytes = readFileSync(path)
+      if ('ev-' + createHash('sha256').update(bytes).digest('hex').slice(0, 24) !== id) throw new Error()
+      const item = receipt.parse(JSON.parse(bytes.toString('utf8')))
+      if (item.ticket !== ticket.id || item.env !== env || item.at > Date.now() || item.at < Date.parse(ticket.createdAt)) throw new Error()
+      const assignment = ticket.assignments.at(-1)
+      const stale = item.at < Date.parse(assignment?.startedAt ?? assignment?.createdAt ?? ticket.createdAt)
+      const count = item.tool === 'db' ? item.rows : item.samples
+      const partial = stale || item.truncated || item.complete !== true || !count || (item.status !== undefined && item.status !== 'observed')
+      return { id, env, tool: item.tool, at: item.at, partial }
+    } catch {
+      throw new Error('Invalid evidence reference for this ticket or environment. Cite a successful dsh-oncall result or mark the claim unconfirmed.')
+    }
+  })
+}
+
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   const ticketId = ticket.id
   const domain = ticketDomain(ticket, host.store.settings().policy.rules)
   return [
     memoryTool(host.memory, { kind: 'worker', session: workerSessionId(ticketId), ticketId, domain }, { domain }),
-    readTool('Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
+    readTool('Read a ticket resource page. Follow next_offset and next_resource when given.',
       true, (resource, offset, limit, signal) => readResource(host.resources, resource, offset, limit, ticketId, signal)),
     tool({
       name: 'orchestrator_ack',
-      description: 'Acknowledge one original human request before substantial work, as the replies section says; it posts as a reply to that message.',
+      description: 'Reply to one original human request before substantial work (see replies).',
       schema: z.object({
         trigger_id: z.string(),
         text: AcknowledgementSchema.describe(`At most ${IM_WORDS} words; Markdown is supported.`),
       }).strict(),
       execute: async args => {
+        if (credentialText(args.text)) throw new Error('Remove credentials before replying')
         const reply = host.engine.reply({ purpose: 'acknowledgement', ticketId, triggerId: args.trigger_id, text: args.text })
         if (reply.status !== 'sent') await host.sendReplies()
         return { trigger_id: args.trigger_id, acknowledgement: host.store.replyStatus(reply.id)!, reused: reply.reused }
@@ -46,9 +93,9 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     }),
     tool({
       name: 'orchestrator_thread_unrelated',
-      description: 'Stop following an attached thread that is not about this ticket, as the work section says; its own threads cannot be dropped.',
+      description: 'Drop an unrelated attached thread. Own threads cannot be dropped.',
       schema: z.object({
-        thread: z.string().min(1).describe('The thread key, which trigger/<id> of one of its messages shows as thread, such as feishu:<chat>:<root> or github:<number>.'),
+        thread: z.string().min(1).describe('Thread from trigger/<id>, e.g. feishu:<chat>:<root> or github:<number>.'),
         reason: z.string().trim().min(1).max(300).describe('One sentence on why the thread is not about this ticket.'),
       }).strict(),
       execute: async args => { host.engine.markUnrelated(ticketId, args.thread, args.reason); return { removed: true, thread: args.thread } },
@@ -79,10 +126,14 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     }),
     tool({
       name: 'orchestrator_report',
-      description: 'Report progress, ready, blocked, failed or dropped, as the work and handoff sections say.',
+      description: 'Report state per work and handoff.',
       schema: z.object({
         state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
         summary: z.string().min(1),
+        ...ticket.mandate.basis.scope?.alert ? {
+          assessment: assessmentSchema.describe('Fact IDs must cite complete evidence.'),
+        } : {},
+        evidence: z.array(citation).max(12).optional().describe('Ticket dsh-oncall evidenceIds and --env for high-confidence alerts.'),
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
         pr_number: z.number().int().positive().nullish().describe(`The ticket's PR: its source PR, or one by ${host.github.deployment.github?.login ?? 'the agent GitHub account'} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
@@ -91,12 +142,35 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
+        const assessment = assessmentSchema.parse(args.assessment)
+        const fields = [args.summary, args.human_action, ...assessment?.inferences ?? [], ...assessment?.unknown ?? [],
+          ...assessment?.unchecked ?? [], ...assessment?.facts.map(item => item.claim) ?? []]
+        if (fields.some(text => text && credentialText(text))) throw new Error('Remove credentials before reporting')
+        const evidence = observations(current, args.evidence ?? [])
+        if (current.mandate.basis.scope?.alert || assessment || evidence.length) {
+          if (/ev-[a-f0-9]{24}/i.test(args.summary)) throw new Error('Keep receipt IDs in evidence and facts, out of the summary.')
+          if (evidence.length) {
+            const trigger = host.resources.store.triggers.get(current.origin.triggerId)
+            const config = feishuKind.schema.safeParse(host.store.settings().sources.feishu?.config)
+            const scope = trigger && alertEnvironment(trigger, config.success ? config.data.incidentRules : undefined)
+            if (scope?.ambiguous || scope?.environment && scope.environment !== evidence[0]!.env)
+              throw new Error('Evidence reference conflicts with the alert environment. Report the uncertainty.')
+          }
+          const complete = new Set(evidence.filter(item => !item.partial).map(item => item.id))
+          if (assessment?.facts.some(fact => !complete.has(fact.id)))
+            throw new Error('Each fact needs a complete receipt in evidence. Move unsupported claims to unknown.')
+          const high = /置信度[：:=\s*]*高|高置信度|confidence[：:=\s*]*high\b|\bhigh[- ]confidence\b/i.test(args.summary)
+          if ((args.state === 'ready' && high || assessment?.confidence === 'high')
+            && (!complete.size || assessment && (assessment.confidence !== 'high' || !assessment.facts.length)))
+            throw new Error('A high-confidence alert conclusion needs a complete query receipt. Check the evidence or report the uncertainty.')
+        }
         const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
           const refused = pull && claimPull(host.github, ticketId, pull)
           if (refused) throw new Error(refused)
-          const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
+          const report = { state: args.state, summary: args.summary, ...assessment ? { assessment } : {}, ...evidence.length ? { evidence } : {},
+            ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report)

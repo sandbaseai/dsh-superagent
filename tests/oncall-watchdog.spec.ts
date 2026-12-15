@@ -1,8 +1,9 @@
 /** Tests for scripts/oncall-watchdog against a fake management API and a stub lark-cli. */
+import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
@@ -111,4 +112,83 @@ it('refuses a non-loopback API and limits in the wrong order before reading anyt
   expect(await watch('--url', 'https://panel.example')).toMatchObject({ code: 2, stderr: expect.stringContaining('loopback') })
   expect(await watch('--warn-minutes', '30', '--stop-minutes', '20')).toMatchObject({ code: 2 })
   expect(calls).toEqual([])
+})
+
+it('inspects fixed-window repeats offline without stopping, notifying or counting refreshes and backoff', async () => {
+  const folder = join(root, '.oncall-evidence')
+  mkdirSync(folder)
+  const add = (at: number, patch: object = {}) => {
+    const raw = JSON.stringify({ ticket: 'private', tool: 'cls', env: 'test', complete: true, truncated: false,
+      at, start: 1, end: 1000, topicHash: 'topic', queryHash: 'query', resultHash: 'result', ...patch })
+    const id = 'ev-' + createHash('sha256').update(raw).digest('hex').slice(0, 24)
+    writeFileSync(join(folder, id), raw)
+    return id
+  }
+  add(100000)
+  add(101000)
+  add(102000, { resultHash: 'new' })
+  add(103000)
+  add(104000)
+  const third = add(105000)
+  add(106000)
+  for (const t of [200000, 250000, 300000]) add(t)
+  for (const t of [301000, 302000, 303000]) add(t, { end: 299000 })
+  const result = await watch('--inspect-worker', root)
+  expect(JSON.parse(result.stdout)).toEqual({ receipts: 13, cycles: [], repeated: [{ tool: 'cls', third, reads: 4 }] })
+  const pair = (t: number, patch: object = {}) => {
+    add(t)
+    return add(t + 1000, { tool: 'prom', queryHash: 'private-metric', ...patch })
+  }
+  pair(400000)
+  pair(402000)
+  pair(404000, { resultHash: 'changed' })
+  pair(406000)
+  pair(408000, { failed: true })
+  pair(410000)
+  pair(412000, { env: 'other' })
+  pair(414000)
+  pair(416000, { complete: false })
+  pair(418000)
+  pair(420000)
+  const thirdRoundEnd = pair(422000)
+  pair(424000)
+  const report = await watch('--inspect-worker', root)
+  expect(JSON.parse(report.stdout).cycles).toEqual([{ tools: ['cls', 'prom'], thirdRoundEnd, reads: 8 }])
+  expect(report.stdout).not.toContain('private')
+  writeFileSync(join(folder, third), '{}')
+  expect((await watch('--inspect-worker', root)).code).toBe(2)
+  expect(calls).toEqual([])
+  expect(sent()).toEqual([])
+  expect(existsSync(join(root, 'state.json'))).toBe(false)
+})
+
+it('excludes release waits, refreshes, backoff and changed requests and never triggers the live watchdog', async () => {
+  const folder = join(root, '.oncall-evidence')
+  mkdirSync(folder)
+  let at = 100000
+  const add = (purpose: string, requestHash = 'fixed') => {
+    const raw = JSON.stringify({ ticket: 'private', tool: 'prom', env: 'test', complete: true, truncated: false, purpose,
+      at: ++at, start: 1, end: 1000, requestHash, queryHash: 'query', resultHash: 'result' })
+    const id = 'ev-' + createHash('sha256').update(raw).digest('hex').slice(0, 24)
+    writeFileSync(join(folder, id), raw)
+    return id
+  }
+  for (const purpose of ['release', 'refresh', 'backoff', 'chart']) {
+    for (let i = 0; i < 3; i++) add(purpose)
+  }
+  for (const hash of ['a', 'a', 'b', 'b']) add('investigate', hash)
+  const silent = add('unspecified')
+  const inspect = (...args: string[]) => watch('--inspect-worker', root, ...args)
+  expect(JSON.parse((await inspect()).stdout)).toMatchObject({ repeated: [], cycles: [] })
+  expect((await inspect('--hint-for', silent)).stdout.trim()).toBe('false')
+  add('investigate')
+  add('investigate')
+  const third = add('investigate')
+  expect((await inspect('--hint-for', third)).stdout.trim()).toBe('true')
+  const fourth = add('investigate')
+  for (const id of [third, fourth]) expect((await inspect('--hint-for', id)).stdout.trim()).toBe('false')
+  expect((await watch('--hint-for', fourth)).code).toBe(2)
+  expect(calls).toEqual([])
+  expect(sent()).toEqual([])
+  expect(existsSync(join(root, 'state.json'))).toBe(false)
 })

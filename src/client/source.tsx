@@ -122,6 +122,13 @@ function SourceRow({ source }: { source: SourceStatusRow }) {
         {valueLabel(t, 'health', item.name)}{t('labelSeparator')}<span className={item.code ? undefined : 'dt-mono'}>{healthText(t,
           item)}</span>
       </p>)}
+      {source.groups?.map(({ name, lag, sync }, index) => <div key={index} className="dt-row-meta">
+        <strong>{name || t('historyGroup', { n: index + 1 })}</strong>
+        <span title={sync?.through}>{lag == null ? t('historyWaiting') : t('historyLag', { n: lag })}</span>
+        {sync?.failed && <span className="dt-error">{t('historyRetry')}</span>}
+        {sync && <span className={sync.retries ? 'dt-error' : undefined}>{t('historyTopics',
+          { n: sync.pending, total: sync.total, retry: sync.retries })}</span>}
+      </div>)}
       {source.filtered.length > 0 && <DisclosureRow icon={<Icon name="filter" />} title={t('sourceFilteredTitle')} open={filteredOpen}
         onToggle={() => setFilteredOpen(!filteredOpen)}>
         <div className="dt-disclosure-body">

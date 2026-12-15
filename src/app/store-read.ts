@@ -8,6 +8,14 @@ export function storeReads(db: DatabaseSync) {
   return {
   /** Newest first by arrival (`rowid`) order rather than trigger timestamp. */
   recentTriggers: (offset = 0, limit = 50): Trigger[] => db.prepare('SELECT value FROM trigger ORDER BY rowid DESC LIMIT ? OFFSET ?').all(limit, offset).map(row => JSON.parse(String(row.value)) as Trigger),
+  /** Same chat and bot, bounded by both message time and arrival. Exclude delayed backfill and filtered notices. */
+  alertHistory: (anchor: Trigger, since: string, limit: number): Trigger[] => values(`SELECT t.value FROM trigger t
+    JOIN disposition d ON d.id = t.id
+    WHERE t.at BETWEEN ? AND ? AND t.rowid < (SELECT rowid FROM trigger WHERE id = ?)
+      AND json_extract(t.value, '$.source') = 'feishu' AND json_extract(t.value, '$.human') = 0
+      AND json_extract(t.value, '$.meta.chatId') = ? AND json_extract(t.value, '$.actor.id') = ?
+      AND json_extract(t.value, '$.meta.alert.key') IS NOT NULL AND json_extract(d.value, '$.filtered') IS NULL
+    ORDER BY t.at DESC, t.rowid DESC LIMIT ?`, since, anchor.at, anchor.id, String(anchor.meta.chatId), anchor.actor.id, limit),
   /** Per-source trigger counts since `since`, plus the latest arrival timestamp across all time. */
   triggerStats: (since: string): Record<string, { received: number; filtered: number; lastAt: string }> => {
     const result: Record<string, { received: number; filtered: number; lastAt: string }> = {}

@@ -1060,6 +1060,7 @@ describe('the Feishu on-call kit', () => {
     expect(relays(next.masterId)).toEqual([])
     // The notice parses as an alert, so its Decision is on its alert Thread.
     expect(unlisted.threads).toHaveLength(2)
+    await expect(runTool(next.masterId, 'orchestrator_read', { resource: `incident/${unlisted.id}` })).rejects.toThrow('listed Feishu bot')
     expect(next.store.decisions.byThread(threadKey(unlisted.threads[0]!)))
       .toEqual([expect.objectContaining({ kind: 'ignore', reason: [expect.objectContaining({ code: 'not_human' })] })])
     const recovery = alertTrigger(clsRecovery)
@@ -1085,7 +1086,7 @@ describe('the Feishu on-call kit', () => {
     expect(candidates(next)).toEqual([expect.objectContaining({ trigger_id: trigger.id, strength: 'inferred' })])
     vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ items: [{ message_id: 'om_qpsfiring', chat_id: TENCENT_CHAT }] })
     const details = await runTool(next.masterId, 'orchestrator_eval', { trigger_id: trigger.id })
-    expect(details).toMatchObject({ text: expect.stringContaining('告警策略: example_alerts_p2/ProviderQPSSpike'), source: { thread: threadKey(trigger.threads[0]!) } })
+    expect(details).toMatchObject({ incident_read: `incident/${trigger.id}`, text: expect.stringContaining('告警策略: example_alerts_p2/ProviderQPSSpike'), source: { thread: threadKey(trigger.threads[0]!) } })
     expect(details).not.toHaveProperty('thread_decisions')
     const accepted = await runTool(next.masterId, 'orchestrator_eval_decide', qpsDecision(trigger.id))
     const ticket = next.store.tickets.get((accepted.ticket as { ticket_id: string }).ticket_id)!
@@ -1100,12 +1101,30 @@ describe('the Feishu on-call kit', () => {
     expect(next.store.decisions.byThread(threadKey(trigger.threads[0]!)).at(-1))
       .toMatchObject({ kind: 'ignore', reason: [expect.objectContaining({ code: 'alert_repeat', triggerId: repeat.id })] })
     expect(next.store.tickets.get(ticket.id)!.inputs).toContainEqual(expect.objectContaining({ kind: 'trigger', triggerId: repeat.id }))
+    const endpoint = `tickets/${ticket.id}/incident`
+    expect(await api('GET', 'tickets/nonexistent/incident')).toMatchObject({ status: 404 })
+    expect(await api('GET', `tickets/${ticket.id}`)).toMatchObject({ body: { mandate: { basis: { scope: { alert: expect.anything() } } } } })
+    const panel = await api('GET', endpoint)
+    expect(panel).toMatchObject({ status: 200, body: { through: repeat.at, truncated: false, events: [
+      { at: trigger.at, matched: ['provider', 'same_alarm'] }, { at: repeat.at, matched: ['anchor'], state: 'ongoing' },
+    ] } })
+    for (const field of ['read', 'key', 'text', 'chatId', 'actor']) expect(JSON.stringify(panel.body)).not.toContain(`"${field}":`)
+    const resource = `incident/${repeat.id}`
+    const history = await runTool(next.masterId, 'orchestrator_read', { resource, limit: 1 })
+    expect(history).toMatchObject({ next_offset: 1, truncated: false, items: [{ read: `trigger/${trigger.id}`, matched: ['provider', 'same_alarm'] }] })
+    expect(await runTool(next.masterId, 'orchestrator_read', { resource, offset: 1 })).toMatchObject({
+      next_offset: null, items: [{ read: `trigger/${repeat.id}`, matched: ['anchor'], state: 'ongoing' }] })
+    await expect(runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource })).rejects.toThrow('main Session')
     expect(next.store.tickets.list()).toHaveLength(1)
     await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'ready', summary: '结论：供应商 A 故障，流量 fallback 到 provider-a（中）。' })
     expect(await runTool(next.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: '**结论**：供应商 A 故障导致 fallback（置信度中）。' }))
       .toEqual({ status: 'sent' })
     const replies = vi.mocked(Commands.prototype.lark).mock.calls.map(([args]) => args).filter(args => args[1] === '+messages-reply')
     expect(replies).toEqual([expect.arrayContaining(['--message-id', 'om_qpsfiring', '--reply-in-thread'])])
+    const feishu = next.store.settings().sources.feishu!
+    await next.settings.save('source:feishu', { ...feishu, enabled: false }, next.store.blockRevision('source:feishu'), 'panel')
+    expect(await api('GET', endpoint)).toEqual({ status: 200, body: null })
+    await expect(runTool(next.masterId, 'orchestrator_read', { resource })).rejects.toThrow('listed Feishu bot')
   })
   it('shows a firing alarm on another object of the rule the earlier ticket, attaches it there, and answers it in its own thread', async () => {
     const next = await alertDeployment()

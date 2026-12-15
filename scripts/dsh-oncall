@@ -31,7 +31,7 @@ import urllib.parse
 import urllib.request
 
 ENV_NAME = re.compile(r'^[a-z0-9][a-z0-9-]{0,30}$')
-KNOWN_KEYS = {'DESCRIPTION', 'CLS_SECRET_ID', 'CLS_SECRET_KEY', 'CLS_REGION', 'CLS_TOPIC_ID', 'CLS_TOPICS', 'CLS_ENDPOINT', 'KUBECONFIG',
+KNOWN_KEYS = {'REPEAT_HINTS', 'DESCRIPTION', 'CLS_SECRET_ID', 'CLS_SECRET_KEY', 'CLS_REGION', 'CLS_TOPIC_ID', 'CLS_TOPICS', 'CLS_ENDPOINT', 'KUBECONFIG',
               'KUBE_CONTEXT', 'KUBE_NAMESPACE', 'KUBECTL', 'GRAFANA_BASE_URL', 'GRAFANA_TOKEN', 'MONITOR_SECRET_ID',
               'MONITOR_SECRET_KEY', 'MONITOR_REGION', 'MONITOR_ENDPOINT', 'CDB_ENDPOINT', 'DB_READ_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER',
               'DB_PASSWORD', 'DB_PROXY_NAMESPACE', 'DB_PROXY_POD', 'MYSQL', 'CHART_PYTHON', 'PROM_URL', 'PROM_USER', 'PROM_TOKEN', 'GRAFANA_PROM_UID'}
@@ -44,7 +44,8 @@ GROUPS = {'cls': ('CLS_SECRET_ID', 'CLS_SECRET_KEY', 'CLS_REGION'), 'kube': ('KU
                  'KUBE_CONTEXT')}
 # `prom` is reported when either of these key sets is complete (see prom_base).
 PROM_GROUPS = (('PROM_URL', 'PROM_TOKEN'), ('GRAFANA_BASE_URL', 'GRAFANA_TOKEN', 'GRAFANA_PROM_UID'))
-MAX_OUTPUT = 200 * 1024
+# Reserve room for the observation id in ticket-local JSON output.
+MAX_OUTPUT = 200 * 1024 - (64 if os.environ.get('DSH_SUPERAGENT_DIR') else 0)
 MAX_LINE = 4000
 SECRETS = []
 
@@ -345,6 +346,103 @@ def analysis_rows(response):
     return rows or [parse_json(record) for record in response.get('AnalysisRecords') or []]
 
 
+def http_samples(payload):
+    """Aggregate only full HTTP records. No URLs, raw logs or request identifiers are retained."""
+    samples = {}
+    for row in payload.get('results', []):
+        item = row.get('content')
+        at = row.get('time')
+        if not isinstance(item, dict) or type(at) is not int or not payload['from'] <= at <= payload['to']:
+            continue
+        paths = [item[k] for k in ('path', 'request_path', 'request_uri') if k in item]
+        statuses = [str(item[k]) for k in ('status', 'http_status', 'status_code') if k in item]
+        versions = [item[k] for k in ('version', 'revision') if k in item]
+        if len(paths) != 1 or len(statuses) != 1 or len(versions) > 1:
+            continue
+        path, status = paths[0], statuses[0]
+        version = versions[0] if versions else ''
+        if not isinstance(path, str) or not path.startswith('/') or not re.fullmatch('[1-5][0-9]{2}', status):
+            continue
+        if versions and (not isinstance(version, str) or not re.fullmatch(r'v\d+\.\d+\.\d+|[a-f0-9]{40}', version)):
+            continue
+        route = hashlib.sha256(path.split('?', 1)[0].encode()).hexdigest()
+        key = (route, version, status)
+        if key not in samples:
+            if len(samples) >= 128:
+                return []
+            samples[key] = {'route': route, 'version': version, 'status': int(status), 'count': 0}
+        samples[key]['count'] += 1
+    return list(samples.values())
+
+
+def repeat_hint(directory, identifier):
+    """Use the installed watchdog in offline mode. Never relay its text or let it interrupt a read."""
+    try:
+        watchdog = Path(__file__).resolve().with_name('oncall-watchdog')
+        check = subprocess.run([sys.executable, '-I', str(watchdog), '--inspect-worker', directory, '--hint-for', identifier],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2, env={})
+        return check.returncode == 0 and check.stdout.strip() == b'true'
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return False
+
+
+def receipt(tool, env, payload, query, *, hints=False, **details):
+    """Write one ticket-local observation. This detects mistakes, not tampering by the OS account."""
+    directory = os.environ.get('DSH_SUPERAGENT_DIR')
+    ticket = os.environ.get('DSH_SUPERAGENT_TICKET', '')
+    if not directory or not re.fullmatch('[0-9a-f]{8,64}', ticket):
+        return
+    digest = lambda text: hashlib.sha256(text.encode()).hexdigest()
+    item = {'ticket': ticket, 'env': env, 'tool': tool, 'at': int(time.time()*1000),
+            'queryHash': digest(query), 'resultHash': digest(redact(json.dumps(payload, sort_keys=True, ensure_ascii=False))),
+            'truncated': bool(payload.get('truncated')), **details}
+    count = item.get('samples', item.get('rows'))
+    item['status'] = ('failed' if item.get('failed') else 'partial' if item['truncated'] or not item.get('complete')
+                      else 'empty' if count == 0 else 'observed' if count else 'unknown')
+    data = json.dumps(item, sort_keys=True, separators=(',', ':'))
+    identifier = 'ev-' + digest(data)[:24]
+    folder = Path(directory) / '.oncall-evidence'
+    try:
+        folder.mkdir(mode=0o700, exist_ok=True)
+        if folder.is_symlink() or not folder.is_dir():
+            raise OSError('invalid receipt directory')
+        with tempfile.NamedTemporaryFile(mode='w', dir=folder, delete=False) as temp:
+            temp.write(data)
+        try:
+            Path(temp.name).replace(folder / identifier)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+    except OSError:
+        # A worker can still investigate with a read-only work directory, but may not cite a missing observation.
+        sys.stderr.write('oncall: evidence receipt unavailable; result is not verified\n')
+        return
+    payload['failureId' if details.get('failed') else 'evidenceId'] = identifier
+    if (hints and item.get('purpose') == 'investigate' and item['status'] in ('observed', 'empty')
+            and item.get('end', item['at']) <= item['at'] - 60000 and size(payload) < MAX_OUTPUT - 256
+            and repeat_hint(directory, identifier)):
+        payload['nextCheck'] = ('Three rounds returned unchanged historical evidence. Check the filter and time window, '
+                                'try an independent source or report uncertainty. Keep scheduled polling and retries.')
+
+
+def failure(tool, env, query, payload, **details):
+    receipt(tool, env, payload, query, failed=True, complete=False, **details)
+    emit(payload)
+    return 1
+
+
+def cls_advice(error):
+    # Use only fixed text. The service error can include user-controlled log content.
+    code = str(error.get('Code', '')).lower()
+    if code.split('.')[0] != 'failedoperation':
+        return {}
+    text = code + ' ' + str(error.get('Message', '')).lower()
+    if 'syntax' in text or 'parse' in text:
+        return {'category': 'syntax', 'nextCheck': 'Keep scope and time fixed. Check quoting. Test the filter, then add one SQL clause at a time.'}
+    if 'column' in text or 'field' in text:
+        return {'category': 'schema', 'nextCheck': 'Check this topic’s indexed fields and types before grouping. Avoid guessing column names.'}
+    return {}
+
+
 def command_cls(args):
     """Search one CLS topic with SearchLog and print the results."""
     values = load(args.env)
@@ -370,10 +468,10 @@ def command_cls(args):
     response = answer.get('Response') if isinstance(answer, dict) else None
     if not isinstance(response, dict):
         raise Failed('CLS answered HTTP ' + str(status) + ' without a Response: ' + cut(text, 500)[0])
-    if response.get('Error'):
-        error = response['Error']
-        emit({'error': {'code': error.get('Code'), 'message': error.get('Message')}, 'requestId': response.get('RequestId')})
-        return 1
+    if response.get('Error') or not 200 <= status < 300:
+        error = response.get('Error') or {'Code': 'HTTP' + str(status), 'Message': 'Request failed'}
+        payload = {'error': {'code': error.get('Code'), 'message': error.get('Message')}, 'requestId': response.get('RequestId'), **cls_advice(error)}
+        return failure('cls', args.env, args.query, payload, start=start, end=end, topicHash=hashlib.sha256(topic.encode()).hexdigest())
     results = [log_entry(result) for result in response.get('Results') or []]
     payload = {'topic': topic, 'from': start, 'to': end, 'count': len(results), 'listOver': response.get('ListOver'),
                'results': results}
@@ -383,6 +481,12 @@ def command_cls(args):
         payload['truncated'] = True
         (payload['results'] or payload['analysis']).pop()
     payload['count'] = len(payload['results'])
+    if os.environ.get('DSH_SUPERAGENT_DIR'):
+        receipt('cls', args.env, payload, args.query, start=start, end=end, samples=payload['count'], aggregateRows=len(payload.get('analysis', [])),
+                purpose=args.purpose, hints=values.get('REPEAT_HINTS') == '1',
+                requestHash=hashlib.sha256(url.encode() + body).hexdigest(), topicHash=hashlib.sha256(topic.encode()).hexdigest(),
+                complete=not response.get('Analysis') and response.get('ListOver') is True and not any(r.get('truncated') for r in results),
+                http=http_samples(payload) if not response.get('Analysis') else [])
     emit(payload)
     return 0
 
@@ -452,6 +556,36 @@ def check_monitor(action, params):
             raise Refused('refused: DescribeAlarmHistories needs StartTime and EndTime in epoch seconds, at most 7 days apart')
 
 
+def cloud_window(action, params):
+    if action == 'GetMonitorData':
+        return {'start': round(iso_seconds(params, 'StartTime') * 1000), 'end': round(iso_seconds(params, 'EndTime') * 1000)}
+    if action in ('DescribeAlarmHistories', 'DescribeSlowLogData'):
+        return {'start': params['StartTime'] * 1000, 'end': params['EndTime'] * 1000}
+    return {}
+
+
+def cloud_samples(action, response, params):
+    if action == 'GetMonitorData':
+        points = response.get('DataPoints')
+        if not isinstance(points, list):
+            return None, False
+        count = 0
+        for point in points:
+            if not isinstance(point, dict) or not isinstance(point.get('Values'), list) or not isinstance(point.get('Timestamps'), list):
+                return None, False
+            if len(point['Values']) != len(point['Timestamps']):
+                return None, False
+            count += sum(type(v) in (int, float) and math.isfinite(v) for v in point['Values'])
+        return count, True
+    key = {'DescribeAlarmHistories': 'Histories', 'DescribeAlarmPolicies': 'Policies', 'DescribeBaseMetrics': 'MetricSet'}.get(action, 'Items')
+    rows = response.get(key)
+    if not isinstance(rows, list) or not all(isinstance(row, dict) and row for row in rows):
+        return None, False
+    total = response.get('TotalCount', response.get('Total'))
+    first = not params.get('Offset') and params.get('PageNumber', 1) == 1
+    return len(rows), first and (total == len(rows) or (total is None and action == 'DescribeBaseMetrics'))
+
+
 def command_monitor(args):
     """Call one read-only Tencent Cloud Monitor API action and print its Response."""
     if len(args.params.encode('utf-8')) > MAX_PARAMS:
@@ -482,11 +616,16 @@ def command_monitor(args):
     if not isinstance(response, dict):
         raise Failed('Cloud Monitor answered HTTP ' + str(status) + ' without a Response: ' + cut(text, 500)[0])
     request_id = response.pop('RequestId', None)
-    if response.get('Error'):
-        error = response['Error']
-        emit({'error': {'code': error.get('Code'), 'message': error.get('Message')}, 'requestId': request_id})
-        return 1
-    emit(shrink({'action': args.action, 'region': region, 'requestId': request_id, 'response': response}, 'response'))
+    if response.get('Error') or not 200 <= status < 300:
+        error = response.get('Error') or {'Code': 'HTTP' + str(status), 'Message': 'Request failed'}
+        payload = {'error': {'code': error.get('Code'), 'message': error.get('Message')}, 'requestId': request_id}
+        return failure('monitor', args.env, json.dumps([region, args.action, params], sort_keys=True), payload, **cloud_window(args.action, params))
+    payload = shrink({'action': args.action, 'region': region, 'requestId': request_id, 'response': response}, 'response')
+    if os.environ.get('DSH_SUPERAGENT_DIR'):
+        count, complete = cloud_samples(args.action, response, params)
+        receipt('monitor', args.env, payload, json.dumps([region, args.action, params], sort_keys=True),
+                samples=count, complete=complete, **cloud_window(args.action, params))
+    emit(payload)
     return 0
 
 
@@ -568,10 +707,10 @@ def command_cdb(args):
     if not isinstance(response, dict):
         raise Failed('TencentDB answered HTTP ' + str(status) + ' without a Response: ' + cut(text, 500)[0])
     request_id = response.pop('RequestId', None)
-    if response.get('Error'):
-        error = response['Error']
-        emit({'error': {'code': error.get('Code'), 'message': error.get('Message')}, 'requestId': request_id})
-        return 1
+    if response.get('Error') or not 200 <= status < 300:
+        error = response.get('Error') or {'Code': 'HTTP' + str(status), 'Message': 'Request failed'}
+        payload = {'error': {'code': error.get('Code'), 'message': error.get('Message')}, 'requestId': request_id}
+        return failure('cdb', args.env, json.dumps([region, args.action, params], sort_keys=True), payload, **cloud_window(args.action, params))
     if args.action == 'DescribeDBInstances':
         # Only what an investigation needs: no addresses, accounts or network ids.
         keep = ('InstanceId', 'InstanceName', 'InstanceType', 'Status', 'Region', 'Zone', 'EngineVersion', 'Memory', 'Volume',
@@ -587,7 +726,12 @@ def command_cdb(args):
             item.pop(key, None)
     if args.action == 'DescribeSlowLogData':
         response['Summary'] = slow_summary(response.get('Items') or [])
-    emit(shrink({'action': args.action, 'region': region, 'requestId': request_id, 'response': response}, 'response'))
+    payload = shrink({'action': args.action, 'region': region, 'requestId': request_id, 'response': response}, 'response')
+    if os.environ.get('DSH_SUPERAGENT_DIR'):
+        count, complete = cloud_samples(args.action, response, params)
+        receipt('cdb', args.env, payload, json.dumps([region, args.action, params], sort_keys=True),
+                samples=count, complete=complete, **cloud_window(args.action, params))
+    emit(payload)
     return 0
 
 
@@ -655,6 +799,34 @@ def check_query(text, flag):
         raise Refused('refused: ' + flag + ' is at most ' + str(MAX_QUERY) + ' characters')
 
 
+def metric_samples(data):
+    """Count finite values, not series labels, empty matrices or NaN markers."""
+    if not isinstance(data, dict) or not isinstance(data.get('result'), list):
+        return None
+    rows = data['result']
+    kind = data.get('resultType')
+    if kind == 'scalar':
+        pairs = [rows]
+    elif kind in ('vector', 'matrix', 'streams') and all(isinstance(row, dict) for row in rows):
+        if kind == 'vector':
+            pairs = [row.get('value') for row in rows]
+        elif all(isinstance(row.get('values'), list) for row in rows):
+            pairs = (v for row in rows for v in row['values'])
+        else:
+            return None
+    else:
+        return None
+    count = 0
+    for pair in pairs:
+        if not isinstance(pair, list) or len(pair) != 2:
+            return None
+        try:
+            count += bool(pair[1]) if kind == 'streams' else math.isfinite(float(pair[1]))
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return count
+
+
 def command_prom(sub, options):
     """GET one Prometheus HTTP API read endpoint and print its data."""
     now_ms = int(time.time() * 1000)
@@ -689,10 +861,12 @@ def command_prom(sub, options):
     answer = parse_json(text)
     if not isinstance(answer, dict) or 'status' not in answer:
         raise Failed('Prometheus answered HTTP ' + str(status) + ' without a status: ' + cut(text, 500)[0])
-    if answer.get('status') != 'success':
-        emit({'status': answer.get('status'), 'httpStatus': status, 'errorType': answer.get('errorType'),
-              'error': answer.get('error')})
-        return 1
+    window = {'start': start, 'end': end} if sub in ('range', 'series', 'labels', 'label-values') else {}
+    if sub == 'query':
+        window = {'time': round(float(dict(params)['time']) * 1000)}
+    if answer.get('status') != 'success' or not 200 <= status < 300:
+        payload = {'status': answer.get('status'), 'httpStatus': status, 'errorType': answer.get('errorType'), 'error': answer.get('error')}
+        return failure('prom', options.env, json.dumps(params), payload, **window)
     data = answer.get('data')
     payload = {'status': 'success'}
     if step is not None:
@@ -704,8 +878,25 @@ def command_prom(sub, options):
     if answer.get('warnings'):
         payload['warnings'] = answer['warnings']
     if getattr(options, 'chart', None):
+        samples = metric_samples(data)
+        receipt('prom', options.env, payload, options.query, samples=samples, purpose='chart',
+                complete=samples is not None and not payload.get('warnings'), **window)
         return render_chart(options, values, payload)
-    emit(shrink(payload, 'result'))
+    payload = shrink(payload, 'result')
+    if sub in ('query', 'range'):
+        result = payload.get('result')
+        count = len(result) if isinstance(result, list) else 0
+        samples = metric_samples(data)
+        receipt('prom', options.env, payload, options.query, series=count, samples=samples,
+                purpose=options.purpose if sub == 'range' else 'instant', requestHash=hashlib.sha256(url.encode()).hexdigest(),
+                hints=values.get('REPEAT_HINTS') == '1',
+                complete=samples is not None and not payload.get('warnings'), **window)
+    else:
+        rows = payload['result']
+        receipt('prom', options.env, payload, json.dumps([path, params]), purpose='metadata',
+                samples=len(rows) if isinstance(rows, list) else None,
+                complete=False, **window)
+    emit(payload)
     return 0
 
 
@@ -726,7 +917,7 @@ def render_chart(options, values, payload):
     if result.returncode != 0:
         raise Failed('the chart did not render: ' + cut(result.stderr.strip(), 500)[0])
     emit({'chart': options.out, 'series': len(payload.get('result') or []), 'step': payload.get('step'),
-          'reply': '[[chart:' + options.out + ']]'})
+          **({'evidenceId': payload['evidenceId']} if 'evidenceId' in payload else {}), 'reply': '[[chart:' + options.out + ']]'})
     return 0
 
 
@@ -860,10 +1051,44 @@ def find_kubectl(values):
     raise Failed('kubectl was not found on PATH; set KUBECTL')
 
 
+def rollout_receipt(env, target, stdout):
+    """Project one deployment without returning its Pod template, environment or image registry."""
+    try:
+        deployment = json.loads(stdout)
+        meta, spec, status = deployment['metadata'], deployment['spec'], deployment['status']
+        namespace, name, container = target.split('/')
+        if deployment['kind'] != 'Deployment' or meta['namespace'] != namespace or meta['name'] != name:
+            raise Failed('wrong Deployment returned')
+        desired = spec['replicas']
+        complete = (type(desired) is int and desired > 0 and status.get('observedGeneration') == meta['generation']
+                    and all(status.get(key) == desired for key in ('replicas', 'updatedReplicas', 'availableReplicas', 'readyReplicas'))
+                    and not status.get('terminatingReplicas') and not meta.get('deletionTimestamp'))
+        images = [c['image'] for c in spec['template']['spec']['containers'] if c['name'] == container]
+        if len(images) != 1:
+            raise Failed('expected exactly one matching container')
+        tag = images[0].split('@')[0].split('/')[-1].partition(':')[2]
+        if not re.fullmatch(r'v\d+\.\d+\.\d+|[a-f0-9]{40}', tag):
+            raise Failed('image tag does not identify a release version or commit')
+        identity = hashlib.sha256(json.dumps([meta['uid'], meta['generation'], images[0]]).encode()).hexdigest()
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Failed('incomplete Deployment response') from None
+    payload = {'target': target, 'version': tag, 'ready': complete, 'replicas': desired}
+    receipt('kube', env, payload, target, samples=1, complete=complete, deployment=identity, version=tag)
+    emit(payload)
+    return 0
+
+
 def command_kube(env, args):
     """Run one read-only kubectl command against the environment's kubeconfig, context and namespace."""
     values = load(env)
     require(values, env, 'KUBECONFIG', 'KUBE_CONTEXT', 'KUBE_NAMESPACE')
+    target = None
+    if args[:1] == ['rollout-evidence']:
+        if len(args) != 2 or not re.fullmatch(r'[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9-]*', args[1]):
+            raise Refused('refused: use kube --env ENV rollout-evidence namespace/deployment/container')
+        target = args[1]
+        namespace, name, _ = target.split('/')
+        args = ['get', 'deployment', name, '-n', namespace, '-o', 'json']
     check_kube(args)
     if args[0] == 'logs':
         args = log_defaults(args)
@@ -877,6 +1102,10 @@ def command_kube(env, args):
         raise Failed('kubectl did not finish within 60 seconds') from None
     except OSError as error:
         raise Failed('kubectl could not run: ' + type(error).__name__) from None
+    if target:
+        if result.returncode:
+            return failure('kube', env, target, {'error': 'Deployment lookup failed'})
+        return rollout_receipt(env, target, result.stdout)
     stdout = result.stdout
     if args[0] == 'logs':
         lines, cut_any = [], False
@@ -890,8 +1119,16 @@ def command_kube(env, args):
     payload = {'exitCode': result.returncode, 'stdout': stdout, 'stderr': cut(result.stderr, 8000)[0]}
     if cut_any:
         payload['truncated'] = True
-    emit(fit_text(payload, 'stdout'))
-    return 0 if result.returncode == 0 else 1
+    payload = fit_text(payload, 'stdout')
+    if result.returncode:
+        return failure('kube', env, json.dumps(args), payload)
+    output = payload['stdout'].strip()
+    # kubectl can print a message or a header even when the resource list is empty.
+    samples = len(output.splitlines()) if args[0] == 'logs' else None
+    receipt('kube', env, payload, json.dumps(args), samples=samples,
+            complete=samples is not None and not payload['stderr'].strip())
+    emit(payload)
+    return 0
 
 
 # ---- db ----
@@ -1025,22 +1262,25 @@ def command_db(args):
         except subprocess.TimeoutExpired:
             forward.kill()
     if code != 0:
-        emit({'error': cut(stderr.strip(), 2000)[0], 'seconds': elapsed})
-        return 1
+        return failure('db', args.env, args.query, {'error': cut(stderr.strip(), 2000)[0], 'seconds': elapsed})
     columns, rows = parse_batch(stdout)
     # EXPLAIN, SHOW and DESCRIBE answer with metadata (an EXPLAIN's `key` is an index name), so only row reads are masked.
     masked = [index for index, name in enumerate(columns) if MASKED_COLUMN.search(name)] if NEEDS_LIMIT.match(plain) else []
+    cut_cell = False
     for row in rows:
         for index in masked:
             if index < len(row) and row[index] is not None:
                 row[index] = '<hidden>'
         for index, cell in enumerate(row):
             if isinstance(cell, str) and len(cell) > MAX_LINE:
+                cut_cell = True
                 row[index] = cell[:MAX_LINE] + '…'
     payload = {'columns': columns, 'rows': rows[:MAX_ROWS], 'rowCount': len(rows), 'seconds': elapsed}
     if masked:
         payload['maskedColumns'] = [columns[index] for index in masked]
-    emit(shrink(payload, 'rows'))
+    payload = shrink(payload, 'rows')
+    receipt('db', args.env, payload, args.query, rows=payload['rowCount'], complete=not cut_cell and len(payload['rows']) == len(rows))
+    emit(payload)
     return 0
 
 
@@ -1089,8 +1329,24 @@ def command_grafana(args):
     payload = {'status': status, 'body': body}
     if size(payload) > MAX_OUTPUT:
         payload = fit_text({'status': status, 'body': text, 'truncated': True}, 'body')
+    query = json.dumps([args.path, params])
+    window = {}
+    proxy = '/api/v1/query' in args.path
+    if proxy:
+        for key, value in params:
+            if key in ('start', 'end', 'time') and re.fullmatch(r'[0-9]{1,19}(?:[.][0-9]{1,9})?', value):
+                scale = 1e-6 if '/loki/' in args.path and len(value.split('.')[0]) == 19 else 1000
+                window[key] = round(float(value) * scale)
+    if not 200 <= status < 300 or isinstance(body, dict) and body.get('status') == 'error':
+        return failure('grafana', args.env, query, payload, **window)
+    count = len(body) if isinstance(body, list) else None
+    complete = False
+    if proxy and isinstance(body, dict) and body.get('status') == 'success':
+        count = metric_samples(body.get('data'))
+        complete = count is not None and not body.get('warnings') and '/loki/' not in args.path
+    receipt('grafana', args.env, payload, query, samples=count, complete=complete, **window)
     emit(payload)
-    return 0 if 200 <= status < 300 else 1
+    return 0
 
 
 # ---- command line ----
@@ -1099,6 +1355,7 @@ USAGE = """usage:
   dsh-oncall envs
   dsh-oncall known [<word> ...]
   dsh-oncall cls --env E --query Q [--topic ID_OR_NAME] [--from -15m] [--to now] [--limit 50] [--sort desc]
+  dsh-oncall kube --env E rollout-evidence namespace/deployment/container
   dsh-oncall kube --env E <kubectl read args...>
   dsh-oncall monitor --env E --action GetMonitorData|DescribeAlarmHistories|DescribeBaseMetrics|DescribeAlarmPolicies
                      --params '<JSON object>' [--region ap-singapore]
@@ -1112,6 +1369,7 @@ USAGE = """usage:
   dsh-oncall prom --env E label-values --label NAME [--match M ...] [--from -1h] [--to now]
   dsh-oncall prom --env E rules|alerts
   dsh-oncall grafana --env E <path> [--param key=value ...]
+For cls and prom range, add --purpose investigate|refresh|release|backoff. Only explicit investigations can receive repeat hints.
 Times: now, -15m/-2h/-1d, epoch milliseconds or ISO-8601. prom range is at most 7 days (step raised to at least
 max(15, range/1100) seconds, so 7 days gives 550 s or more); series, labels and label-values windows at most 6 h. monitor GetMonitorData takes
 StartTime/EndTime as ISO-8601 at most 24 h apart and Period >= 60; DescribeAlarmHistories takes StartTime/EndTime in
@@ -1175,6 +1433,9 @@ def parse_options(argv, spec, positional=None):
     return options
 
 
+PURPOSE = ('purpose', 'unspecified', ('investigate', 'refresh', 'release', 'backoff'))
+
+
 def run(argv):
     """Dispatch one command and return its exit status."""
     if not argv or argv[0] in ('-h', '--help', 'help'):
@@ -1208,7 +1469,7 @@ def run(argv):
         window = {'--from': ('from_', '-1h', str), '--to': ('to', 'now', str)}
         matches = {'--match': ('match', [], str)}
         spec = {'query': {'--query': ('query', None, str), '--time': ('time', 'now', str)},
-                'range': {'--query': ('query', None, str), **window, '--step': ('step', 60, int)},
+                'range': {'--purpose': PURPOSE, '--query': ('query', None, str), **window, '--step': ('step', 60, int)},
                 'chart': {'--query': ('query', None, str), **window, '--step': ('step', 60, int), '--title': ('title', None, str),
                           '--out': ('out', None, str), '--label': ('label', '', str)},
                 'series': {**matches, **window}, 'labels': {**matches, **window},
@@ -1232,7 +1493,7 @@ def run(argv):
         options.env = env
         return command_db(options)
     if command == 'cls':
-        options = parse_options(rest, {'--query': ('query', None, str), '--topic': ('topic', None, str),
+        options = parse_options(rest, {'--purpose': PURPOSE, '--query': ('query', None, str), '--topic': ('topic', None, str),
                                        '--from': ('from_', '-15m', str), '--to': ('to', 'now', str),
                                        '--limit': ('limit', 50, int), '--sort': ('sort', 'desc', ('asc', 'desc'))})
         if not options.query:

@@ -389,7 +389,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
 | `src/sources/feishu-alert.ts` | Alert notices of monitoring bots (Tencent Cloud Observability cards, CLS text, a site's fallback page) parsed into a kind, status, policy and object, the alert Thread that groups one policy and object, `screenAlert`, and `looksLikeAlert`, by which the `alerts` health entry reports bot messages shaped like alerts that did not parse |
 | `src/sources/feishu-repeat.ts` | Repeat notices: a firing alarm that a ticket on its alert Thread last finished analysing within `repeatWindowHours` gets a reply with that conclusion and a link to the analysis, at most once per `repeatNoticeMinutes` on the Thread Each such repeat also gets a ✅ reaction. |
-| `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
+| `src/app/incident.ts` | Shared Feishu alert admission and on-demand Ticket timeline. The latest notice on the originating alarm thread anchors a six-hour lookback. Only labels, policy, state, time and match reasons go to the panel. |
+| `src/sources/feishu-incident.ts` | Read-only alert timeline, scoped labels and directional dependency hints for the main Session |
+| `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, per-chat recovery with independent topic retries and a conservative rollback cursor, chat names and polling of subscribed topics |
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, with `[[chart:<name>.png]]` lines sent as image replies from the ticket directory, `sent` or `gone` |
 | `src/sources/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |

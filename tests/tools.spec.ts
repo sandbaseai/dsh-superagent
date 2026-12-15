@@ -1,4 +1,7 @@
 /** Session tool registration, role-scoped resource reads, and routing/settings tool contracts. */
+import { createHash } from 'node:crypto'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
@@ -488,4 +491,92 @@ it('gives a worker the other messages of the request its ticket was accepted fro
   const page = await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `ticket/${ticket.id}` })
   expect(page).toMatchObject({ batch: [{ trigger_id: other, read: `trigger/${other}` }] })
   expect(await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `trigger/${other}` })).toMatchObject({ trigger_id: other })
+})
+
+it('checks ticket-local evidence before closing a high-confidence alert and keeps receipts out of the human summary', async () => {
+  const trigger = feishu('1', '@bot investigate')
+  trigger.meta.alert = { status: 'firing', key: 'example', object: 'env=test' }
+  const { ticket, sessionId } = await h.acceptedTicket(trigger)
+  const folder = join(ticket.execution!.directory, '.oncall-evidence')
+  mkdirSync(folder, { recursive: true })
+  const record = (patch: object) => {
+    const raw = JSON.stringify({ ticket: ticket.id, env: 'test', tool: 'cls', at: Date.now(), truncated: false,
+      queryHash: '1'.repeat(64), resultHash: '2'.repeat(64), complete: true, samples: 10, ...patch })
+    const id = 'ev-' + createHash('sha256').update(raw).digest('hex').slice(0, 24)
+    writeFileSync(join(folder, id), raw)
+    return { id, env: 'test' }
+  }
+  const summary = '**结论**：已确认（置信度：高）。'
+  const report = (evidence: object[]) => h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary, evidence })
+  const good = record({})
+  for (const refs of [[], [record({ failed: true })], [record({ at: 1 })], [record({ samples: 0 })], [record({ truncated: true })], [record({ complete: false })],
+    [record({ ticket: 'another' })], [{ ...good, env: 'other' }], [{ id: 'ev-' + '0'.repeat(24), env: 'test' }]]) {
+    await expect(report(refs)).rejects.toThrow(/receipt|reference/)
+    expect(h.runtime.store.tickets.get(ticket.id)?.ended).toBeUndefined()
+  }
+  const other = { ...record({ env: 'stage' }), env: 'stage' }
+  for (const refs of [[other], [good, other], [good, good], [record({ complete: undefined })],
+    [record({ tool: 'monitor', samples: undefined })], [record({ tool: 'grafana', samples: null })],
+    [record({ tool: 'prom', samples: undefined, series: 1 })], [record({ status: 'partial' })]]) {
+    await expect(report(refs)).rejects.toThrow(/receipt|reference/)
+  }
+  const assessment = { confidence: 'high', facts: [{ claim: 'Ten matches', id: good.id }],
+    inferences: ['Likely retry'], unknown: ['First occurrence'], unchecked: ['Other regions'] }
+  const submit = (patch: object) => h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary, evidence: [good], assessment, ...patch })
+  await expect(submit({ summary: 'Confidence: high', evidence: [], assessment: undefined })).rejects.toThrow(/receipt/)
+  await expect(submit({ summary: '高置信度', evidence: [], assessment: undefined })).rejects.toThrow(/receipt/)
+  await expect(submit({ summary: good.id })).rejects.toThrow(/receipt/)
+  await expect(submit({ assessment: { ...assessment, facts: [] } })).rejects.toThrow(/receipt/)
+  await expect(submit({ assessment: { ...assessment, facts: [{ claim: 'Other', id: other.id }] } })).rejects.toThrow(/receipt/)
+  await expect(submit({ assessment: { ...assessment, confidence: 'low' } })).rejects.toThrow(/receipt/)
+  await submit({})
+  const completed = h.runtime.store.tickets.get(ticket.id)!
+  expect(completed.ended?.outcome).toBe('completed')
+  expect(completed.assignments.at(-1)?.report).toMatchObject({ summary, evidence: [{ ...good, tool: 'cls', partial: false }] })
+})
+
+it('keeps an inconclusive alert readable without inventing evidence or treating unchecked work as failure', async () => {
+  const trigger = feishu('1', '@bot investigate')
+  trigger.meta.alert = { status: 'firing', key: 'example' }
+  const { ticket, sessionId } = await h.acceptedTicket(trigger)
+  const assessment = { confidence: 'unconfirmed', facts: [], inferences: [], unknown: ['CLS query failed'], unchecked: ['Database'] }
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '未确认', assessment })
+  const assignment = h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!
+  for (const path of ['result', 'report/' + assignment.id]) {
+    const page = await read('ticket/' + ticket.id + '/' + path)
+    expect(page).toMatchObject({ assessment })
+    expect(page).not.toHaveProperty('evidence')
+  }
+})
+
+it('keeps legacy high-confidence reports with a complete receipt readable and separates the evidence from the summary', async () => {
+  const trigger = feishu('1', '@bot investigate')
+  trigger.meta.alert = { status: 'firing', key: 'example' }
+  const { ticket, sessionId } = await h.acceptedTicket(trigger)
+  const folder = join(ticket.execution!.directory, '.oncall-evidence')
+  mkdirSync(folder, { recursive: true })
+  const data = JSON.stringify({ ticket: ticket.id, env: 'test', tool: 'cls', at: Date.now(), truncated: false,
+    queryHash: '1'.repeat(64), resultHash: '2'.repeat(64), complete: true, samples: 1 })
+  const id = 'ev-' + createHash('sha256').update(data).digest('hex').slice(0, 24)
+  writeFileSync(join(folder, id), data)
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '置信度：高', evidence: [{ id, env: 'test' }] })
+  const page = await read('ticket/' + ticket.id + '/result')
+  expect(page).toMatchObject({ evidence: [{ id, partial: false }] })
+  expect(JSON.stringify(page)).not.toContain('queryHash')
+  expect(h.runtime.store.tickets.get(ticket.id)?.assignments.at(-1)?.report?.summary).toBe('置信度：高')
+})
+
+it('refuses credential-bearing reports, handoffs and replies before writing or relaying them', async () => {
+  const trigger = feishu('1', '@bot investigate')
+  trigger.meta.alert = { status: 'firing', key: 'example' }
+  const { ticket, sessionId } = await h.acceptedTicket(trigger)
+  const text = 'Authorization: Bearer synthetic-credential'
+  const report = (patch: object) => h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'unknown', ...patch })
+  await expect(report({ summary: text })).rejects.toThrow(/credentials/)
+  await expect(report({ human_action: text })).rejects.toThrow(/credentials/)
+  await expect(report({ assessment: { facts: [], inferences: [], unchecked: [text], unknown: [], confidence: 'unconfirmed' } })).rejects.toThrow(/credentials/)
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_ticket_note', { ticket_id: ticket.id, text })).rejects.toThrow(/credentials/)
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text })).rejects.toThrow(/credentials/)
+  expect(h.runtime.store.tickets.get(ticket.id)?.ended).toBeUndefined()
+  expect(JSON.stringify([h.runtime.store.tickets.get(ticket.id), h.relays(h.runtime.masterId), h.relays(sessionId)])).not.toContain(text)
 })

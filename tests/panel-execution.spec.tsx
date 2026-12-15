@@ -222,3 +222,79 @@ it('sends one stop for a double click on Confirm', async () => {
   await act(async () => { confirm.click(); confirm.click() })
   expect(server.requests.filter(request => request.path === 'tickets/t1/stop')).toHaveLength(1)
 })
+
+it('links facts to chronological receipts and keeps partial evidence out of facts', async () => {
+  const assignment = server.ticketDetails.t1!.assignments[0]!
+  assignment.deliveredAt = assignment.report!.at
+  assignment.report = { ...assignment.report!, state: 'ready', evidence: [
+    { id: 'later', env: 'test', tool: 'cls', at: 2000, partial: false },
+    { id: 'earlier', env: 'test', tool: 'prom', at: 1000, partial: true },
+  ], assessment: { confidence: 'medium', facts: [{ id: 'later', claim: 'error logged' }, { id: 'earlier', claim: 'unsupported' }],
+    inferences: ['possible timeout'], unknown: ['<img src=x>'], unchecked: ['upstream'] } }
+  at({ page: 'execution', id: 't1' })
+  await mount()
+  expect(text()).toContain(zh.reportSuperseded)
+  expect(text()).toContain(zh['confidence.medium'])
+  expect(all('.dt-investigation li').map(item => item.textContent)).toEqual(['[2] error logged', 'possible timeout', '<img src=x>', 'upstream'])
+  expect(all('.dt-investigation img, .dt-receipt')).toHaveLength(0)
+  expect(text()).toContain(zh.incompleteReceipts.replace('{count}', '1'))
+  await click(zh.receipts.replace('{count}', '2'))
+  expect(all('.dt-receipt code').map(item => item.textContent)).toEqual(['earlier', 'later'])
+  expect(all('.dt-receipt')[0]?.textContent).toContain(zh.receiptPartial)
+  expect(all('.dt-receipt')[1]?.textContent).toContain(zh.receiptComplete)
+  await remount(en)
+  for (const label of [en.investigation, en['confidence.medium'], en['assessment.unknown'], en['assessment.unchecked'],
+    en['assessment.inferences'], en.reportSuperseded]) expect(text()).toContain(label)
+})
+
+it('keeps evidence from a prior assignment behind a history toggle when a retry has no report', async () => {
+  const { assignments } = server.ticketDetails.t1!
+  assignments[0]!.state = 'ended'
+  assignments[0]!.report!.evidence = [{ id: 'old', env: 'test', tool: 'db', at: 1000, partial: false }]
+  assignments.push({ id: 'a2', state: 'running', createdAt: '2026-09-22T00:10:00Z' })
+  at({ page: 'execution', id: 't1' })
+  await mount()
+  expect(text()).toContain(zh.noInvestigation)
+  expect(all('.dt-investigation')).toHaveLength(0)
+  await click(zh.pastInvestigation.replace('{number}', '1'))
+  await click(zh.receipts.replace('{count}', '1'))
+  expect(all('.dt-receipt code')[0]?.textContent).toBe('old')
+})
+
+it('shows an unconfirmed assessment without claiming any receipts', async () => {
+  server.ticketDetails.t1!.assignments[0]!.report!.assessment = { confidence: 'unconfirmed', facts: [], inferences: [],
+    unknown: ['No signal'], unchecked: [] }
+  at({ page: 'execution', id: 't1' })
+  await mount()
+  expect(text()).toContain(zh['confidence.unconfirmed'])
+  expect(text()).toContain('No signal')
+  expect(all('.dt-investigation .dt-disclosure')).toHaveLength(0)
+  expect(text()).not.toContain(zh.investigationFacts)
+})
+
+it('loads an alarm timeline only while expanded and marks uncertain scope and partial history', async () => {
+  server.ticketDetails.t1!.mandate.basis.scope = { alert: {} }
+  const event = { at: '2026-09-22T00:01:00Z', rule: 'checkout', state: 'recovered', matched: ['upstream'],
+    labels: { service: 'payments' }, configured: ['service'] as ('service')[], missingScope: ['region'] as ('region')[], ambiguous: [] }
+  server.incident = { since: '2026-09-21T18:02:00Z', through: '2026-09-22T00:02:00Z', truncated: true, events: [
+    event, { ...event, at: '2026-09-22T00:02:00Z', state: 'ongoing', matched: ['anchor'], ambiguous: ['region'] },
+  ] }
+  at({ page: 'execution', id: 't1' })
+  await mount()
+  const reads = () => server.requests.filter(item => item.path === 'tickets/t1/incident')
+  expect(reads()).toHaveLength(0)
+  await click(zh.incidentTitle)
+  expect(reads()).toHaveLength(1)
+  expect(all('.dt-incident li')).toHaveLength(2)
+  for (const label of [zh.incidentTruncated, zh.incidentConfigured, zh.incidentMissing, zh.incidentAmbiguous, zh['alarm.recovered'],
+    zh['signal.upstream'], zh['signal.anchor'], zh['alarm.ongoing'], 'payments']) expect(text()).toContain(label)
+  await remount(en)
+  await click(en.incidentTitle)
+  expect(text()).toContain(en.incidentIntro)
+  expect(text()).toContain(en['alarm.recovered'])
+  await click(en.incidentTitle)
+  server.incident = null
+  await click(en.incidentTitle)
+  expect(text()).toContain(en.incidentUnavailable)
+  expect(all('.dt-incident li')).toHaveLength(0)
+})

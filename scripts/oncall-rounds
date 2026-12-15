@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Read-only anonymous assignment usage for the ten most recently ended tickets."""
+from datetime import datetime
+import hashlib
+import json
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+
+
+def at(stamp):
+    return round(datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp() * 1000)
+
+
+def summarize(assignments, lines):
+    windows = [(at(a['startedAt']), at(a['endedAt']) if a.get('endedAt') else None)
+               for a in assignments if a.get('startedAt')]
+    rows = [dict(messages=0, tools=0, errors=0, input=0, output=0, missing=0, repeatedCalls=0, tailMessages=0, tailTokens=0) for _ in range(len(windows)+1)]
+    seen = [set() for _ in rows]
+    owners = {}
+    for line in lines:
+        event = json.loads(line)
+        kind = event.get('type')
+        if kind not in ('assistant/message', 'tool/call', 'tool/result'):
+            continue
+        time = event.get('time')
+        hits = [i for i, (start, end) in enumerate(windows) if type(time) is int and end is not None and start <= time < end]
+        index = hits[0] if len(hits) == 1 else -1
+        data = event.get('data') or {}
+        turn = data.get('turn')
+        tail = False
+        if type(turn) is int and index >= 0:
+            owners.setdefault(turn, set()).add(index)
+        elif type(turn) is int and not hits and type(time) is int and kind == 'assistant/message' and len(owners.get(turn, ())) == 1:
+            # A final model answer can arrive just after the report closes its assignment.
+            owner = next(iter(owners[turn]))
+            end = windows[owner][1]
+            if end is not None and 0 <= time-end < 60000 and not any(end <= start <= time for start, _ in windows):
+                index = owner
+                tail = True
+        row = rows[index]
+        if kind == 'tool/result':
+            row['errors'] += int(bool((data.get('message') or {}).get('isError')))
+        elif kind == 'tool/call':
+            row['tools'] += 1
+            if data.get('name') != 'bash' or index < 0:
+                continue
+            try:
+                args = json.loads(data.get('arguments'))
+            except (ValueError, TypeError):
+                continue
+            cmd = args.get('command') if isinstance(args, dict) else None
+            if isinstance(cmd, str) and re.match(r'^\s*(?:[\w./-]+/)?dsh-oncall\s+(check|cls|prom|monitor|db|kube|grafana|cdb)\b', cmd):
+                digest = hashlib.sha256(cmd.encode()).digest()
+                row['repeatedCalls'] += int(digest in seen[index])
+                seen[index].add(digest)
+        else:
+            row['messages'] += 1
+            row['tailMessages'] += int(tail)
+            usage = data.get('usage') or {}
+            pair = [usage.get(k) for k in ('inputTokens', 'outputTokens')]
+            if all(type(n) is int and n >= 0 for n in pair):
+                row['input'] += pair[0]
+                row['output'] += pair[1]
+                if tail and row['tailTokens'] is not None:
+                    row['tailTokens'] += sum(pair)
+            else:
+                row['missing'] += 1
+                if tail:
+                    row['tailTokens'] = None
+    for row in rows:
+        if not row['messages'] or row['missing']:
+            row['input'] = row['output'] = None
+    total = None if any(r['missing'] for r in rows) or not any(r['messages'] for r in rows) else sum(
+        r['input'] + r['output'] for r in rows if r['messages'])
+    return dict(tokens=total, rounds=rows[:-1], unattributed=rows[-1])
+
+
+def analyze(database, sessions):
+    query = """select id,json_extract(value,'$.assignments') from ticket where json_extract(value,'$.ended.at') is not null
+               order by json_extract(value,'$.ended.at') desc,id limit 10"""
+    with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=3) as db:
+        tickets = db.execute(query).fetchall()
+    folders = {}
+    for folder in sessions.glob('*/worker-*'):
+        folders.setdefault(folder.name, []).append(folder)
+    result = []
+    for ticket, assignments in tickets:
+        matches = folders.get('worker-' + ticket, [])
+        files = sorted(matches[0].glob('session*.zstd')) if len(matches) == 1 else []
+        if not files:
+            result.append(None)
+            continue
+        try:
+            output = subprocess.run(['zstd', '-dc', '--', *files], capture_output=True, timeout=30, check=True).stdout
+            result.append(summarize(json.loads(assignments), output.splitlines()))
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError):
+            result.append(None)
+    return result
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 3:
+        sys.exit('usage: oncall-rounds DATABASE SESSIONS')
+    try:
+        print(json.dumps(analyze(Path(sys.argv[1]), Path(sys.argv[2]))))
+    except (sqlite3.Error, OSError):
+        sys.exit('oncall-rounds: unavailable database or sessions')
