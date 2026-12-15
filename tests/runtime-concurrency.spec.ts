@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
 import { Later } from '../src/app/effects.ts'
 import { reportRelay } from '../src/app/notices.ts'
-import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
+import { investigationHint, WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
@@ -940,4 +940,22 @@ describe('the Executor\'s parts', () => {
     expect(ready.id).toMatch(/^report:/)
     expect(JSON.parse(ready.text)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: 't1' }, trigger_id: 'tr1', state: 'ready', answer_to: 'tr9', summary: 'Done' })
   })
+})
+
+it('points only to an immediately preceding investigation without replaying text or stale facts', () => {
+  const at = '2026-01-01T00:00:00Z'
+  const ended: Ticket['assignments'][number] = { id: 'previous', state: 'ended', createdAt: at,
+    report: { at, state: 'ready', summary: 'private summary', evidence: [
+      { id: 'private-id', env: 'private', tool: 'cls', at: 1, partial: false },
+      { id: 'partial', env: 'private', tool: 'cls', at: 1, partial: true }],
+      assessment: { confidence: 'low', facts: [], unknown: ['private unknown'], unchecked: ['another'], inferences: [] } } }
+  const next = { id: 'next', state: 'pending' as const, createdAt: at }
+  const hint = (...assignments: Ticket['assignments']) => investigationHint({ id: 'own', assignments })
+  expect(hint(next)).toEqual({})
+  expect(hint(ended, next)).toMatchObject({ previous_investigation: {
+    read: 'ticket/own/report/previous', complete_receipts: 1, open_checks: 2, at } })
+  expect(JSON.stringify(hint(ended, next))).not.toContain('private')
+  expect(hint({ ...ended, deliveredAt: at }, next)).toEqual({})
+  expect(hint(ended, { ...next, state: 'ended' }, next)).toEqual({})
+  expect(hint({ ...ended, report: { at, state: 'ready', summary: 'legacy' } }, next)).toEqual({})
 })

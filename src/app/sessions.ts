@@ -4,7 +4,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { dirname } from 'node:path'
+import { lstatSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
@@ -23,6 +24,7 @@ import type { RegisterTool, Tool } from './tools/tool.ts'
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
+  readonly stateDir?: string
   /** DSH Cordis context: sessions, agents, persistence, and their events. */
   readonly context: Context
   readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
@@ -51,6 +53,24 @@ interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: 
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
+const TRIAL_PRESET = 'dsh-superagent-worker-trial'
+/** Reserve before asynchronous creation. Repeated launches use the same slot, even after a restart. */
+export function workerPreset(host: Pick<SessionsHost, 'store' | 'stateDir'>, id: string, create: boolean) {
+  const ticket = host.store.tickets.get(id)
+  if (!ticket || !ticket.mandate.basis.scope?.alert || !ticket.channels.some(channel => channel.source === 'feishu')) return WORKER_PRESET
+  const cohort = host.store.get(KV.sessions.trial) ?? []
+  const index = cohort.indexOf(id)
+  if (index >= 0) return index % 10 === 0 ? TRIAL_PRESET : WORKER_PRESET
+  if (!create || !host.stateDir || cohort.length >= 50 || ticket.assignments.length !== 1 || ticket.assignments[0]?.startedAt) return WORKER_PRESET
+  try {
+    const marker = lstatSync(join(host.stateDir, 'worker-trial-v1'))
+    const now = Date.now()
+    if (!marker.isFile() || marker.size || marker.mode & 0o077 || marker.mtimeMs > now || now - marker.mtimeMs >= 48 * 3600_000
+      || !(Date.parse(ticket.createdAt) >= marker.mtimeMs)) return WORKER_PRESET
+  } catch { return WORKER_PRESET }
+  host.store.set(KV.sessions.trial, [...cohort, id])
+  return cohort.length % 10 === 0 ? TRIAL_PRESET : WORKER_PRESET
+}
 declare module '@deepseek-ai/cordis' {
   interface Events {
     /** DSH's agent preset registry selected `agentPreset` for a Session. */
@@ -132,7 +152,8 @@ export class Sessions {
     ctx.inject(['agentPresets'], child => {
       child.on('agent-preset/selected', (sessionId, preset) => {
         const ticketId = ticketOfSession(sessionId), agent = ctx.agents.get(sessionId as SessionId)
-        const ours = sessionId === this.host.masterId ? ROUTER_PRESET : ticketId && this.host.store.tickets.get(ticketId) ? WORKER_PRESET : undefined
+        const ours = sessionId === this.host.masterId ? ROUTER_PRESET : ticketId && this.host.store.tickets.get(ticketId)
+          ? workerPreset(this.host, ticketId, false) : undefined
         if (!ours || preset === ours || !agent) return
         const presets = child.get('agentPresets') as { select(agent: Agent, preset: string): Promise<string> }
         presets.select(agent, ours).catch(() => {})
@@ -150,7 +171,7 @@ export class Sessions {
       const workspace = await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
       await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
-        agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
+        agentPreset: role === 'worker' ? workerPreset(this.host, ticketOfSession(id) ?? '', true) : ROUTER_PRESET })
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error

@@ -39,7 +39,7 @@ export const KV = {
   /** Schedules: the last minute the scheduler went through, and each job's recent runs, newest first. */
   schedules: { tick: record<string>('schedule-tick'), runs: family<ScheduleRun[], [job: string]>('schedule-runs:') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
-  sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
+  sessions: { trial: record<string[]>('worker-trial-cohort-v1'), prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),
     prompts: record<number | null>('prompt-notification'), settings: record<number | null>('settings-notification') },

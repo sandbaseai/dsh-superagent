@@ -1,6 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { workerPreset } from '../src/app/sessions.ts'
+import { mkdtempSync, rmSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
@@ -1021,8 +1022,41 @@ describe('the Feishu on-call kit', () => {
   }
   const alertTrigger = (message: typeof clsAlert) => feishuTrigger(historyEvent(message, message.chat_id, false), 'ou_bot', 'cli_bot')!
 
+  it('enrolls only fresh alert workers with an active marker and remembers five of fifty across retries', async () => {
+    const next = runtime
+    const marker = join(directory, 'worker-trial-v1')
+    const fixture = (await acceptedTicket()).ticket
+    const choose = (id: string, create = true) => workerPreset({ stateDir: directory, store: next.store }, id, create)
+    const standard = 'dsh-superagent-worker', trial = standard + '-trial'
+    const add = (i: number) => {
+      const id = 'trial-' + i
+      next.store.tickets.save({ ...fixture, id, createdAt: new Date().toISOString(),
+        mandate: { ...fixture.mandate, basis: { ...fixture.mandate.basis, scope: alertTrigger(clsAlert).meta } },
+        assignments: [{ id, state: 'pending', createdAt: fixture.createdAt }] })
+      return id
+    }
+    expect(choose(add(99))).toBe(standard)
+    writeFileSync(marker, '', { mode: 0o600 })
+    const expired = new Date(Date.now() - 49 * 3600_000)
+    utimesSync(marker, expired, expired)
+    expect(choose(add(98))).toBe(standard)
+    const stamp = new Date(Date.now() - 1000)
+    utimesSync(marker, stamp, stamp)
+    expect(choose(fixture.id)).toBe(standard)
+    expect(choose(add(0), false)).toBe(standard)
+    for (let i = 0; i < 51; i++) expect(choose(add(i))).toBe(i < 50 && i % 10 === 0 ? trial : standard)
+    expect(choose('trial-0')).toBe(trial)
+    expect(choose('trial-1')).toBe(standard)
+    rmSync(marker)
+    expect(choose('trial-40', false)).toBe(trial)
+  })
+
   it('investigates a CLS alert from a listed Feishu bot without GitHub: inferred candidate, silent accept under tencent-alert, worker without GitHub, one reply in the alert thread', async () => {
     const next = await alertDeployment()
+    const marker = join(directory, 'worker-trial-v1')
+    writeFileSync(marker, '', { mode: 0o600 })
+    const stamp = new Date(Date.now() - 2000)
+    utimesSync(marker, stamp, stamp)
     const trigger = alertTrigger(clsAlert)
     expect(trigger.human).toBe(false)
     await receive(trigger, next)
@@ -1041,6 +1075,8 @@ describe('the Feishu on-call kit', () => {
     expect(next.store.replyStatus(key('ack', trigger.id))).toBeUndefined()
     await next.idle()
     const sessionId = `worker-${ticket.id}`
+    expect(controller.create.mock.calls.map(([options]) => options)).toContainEqual(
+      expect.objectContaining({ sessionId, agentPreset: 'dsh-superagent-worker-trial' }))
     const rule = kitPolicy().rules[0]!
     expect(await runTool(sessionId, 'orchestrator_read', { resource: `ticket/${ticket.id}/assignment` }))
       .toMatchObject({ text: expect.stringContaining(`${rule.name} (${rule.id}): ${rule.instruction}`) })
