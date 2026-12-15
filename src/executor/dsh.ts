@@ -21,6 +21,23 @@ import { Activities, type Activity, type ActivityEvent } from './activity.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 
 const now = (): string => new Date().toISOString()
+/**
+ * Give a resumed worker a bounded route back to its own previous investigation after compaction.
+ * Never copy model prose or receipt identifiers into a new assignment. The read tool checks ticket ownership.
+ */
+export function investigationHint(ticket: Pick<Ticket, 'id' | 'assignments'>) {
+  const prior = ticket.assignments.at(-2)
+  const report = prior?.report
+  if (!prior || prior.state !== 'ended' || !report || prior.deliveredAt && prior.deliveredAt >= report.at) return {}
+  const complete = report.evidence?.filter(item => !item.partial).length ?? 0
+  const gaps = (report.assessment?.unknown.length ?? 0) + (report.assessment?.unchecked.length ?? 0)
+  if (!complete && !gaps) return {}
+  return { previous_investigation: {
+    read: `ticket/${ticket.id}/report/${prior.id}`, at: report.at, complete_receipts: complete, open_checks: gaps,
+    guidance: 'Historical only. Reuse the method if relevant. Recheck changed signals and verify scope and time before drawing conclusions.',
+  } }
+}
+
 /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
 export const workerSessionId = (ticketId: string): string => `worker-${ticketId}`
 export interface WorkerActivity { ticketId: string; turn: boolean; jobs: number }
@@ -506,10 +523,11 @@ export class DshExecutor implements Executor {
     const card = told || !source ? undefined : await this.triggerCard(ticket, source.id)
     if (!current()) return
     const batch = told ? [] : batchOf(this.host, ticket).map(batchLine)
-    const text = told ? JSON.stringify({ ticket_id: ticket.id, assignment: ticket.assignments.length, ...retried })
+    const hint = agent.session.header?.agentPreset === 'dsh-superagent-worker-trial' ? investigationHint(ticket) : {}
+    const text = told ? JSON.stringify({ ticket_id: ticket.id, assignment: ticket.assignments.length, ...retried, ...hint })
       : JSON.stringify({ ticket_id: ticket.id, title: ticket.title, ...(brief ? { assignment: brief } : {}),
         ...(read ? { assignment_chars: chars, assignment_read: read } : {}), ...(card ? { trigger: card } : {}),
-        ...(batch.length ? { batch } : {}), ...retried })
+        ...(batch.length ? { batch } : {}), ...retried, ...hint })
     const requestId = later ? `assignment:${ticket.id}:${assignment.id}` : first
     await this.host.sessions.prompt(sessionId, requestId, text, 'queue',
       () => { if (!current()) throw new Error('Launch authorization changed before worker delivery') },

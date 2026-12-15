@@ -115,3 +115,32 @@ it('splits worker usage once across assignments, labels late answers and withhol
     ], unattributed: { input: 86, messages: 2 } }])
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
+
+it('screens long contexts and incomplete investigations without exporting content or counting missing usage as zero', () => {
+  const root = mkdtempSync(join(tmpdir(), 'worker-review-'))
+  try {
+    const path = join(root, 'source.sqlite'), db = new DatabaseSync(path)
+    db.exec('create table ticket(id text primary key, value text)')
+    const time = Date.parse(start)
+    const report = { summary: 'private summary', evidence: [{ id: 'private', partial: false }], assessment: { unknown: ['private'] } }
+    const assignments = [{ startedAt: start, endedAt: new Date(time + 100).toISOString(), report },
+      { startedAt: new Date(time + 100).toISOString(), endedAt: end }]
+    const message = (inputTokens: number) => ({ time: time + 1, type: 'assistant/message', data: { usage: { inputTokens, outputTokens: 1 } } })
+    for (const [id, events] of [['a', [message(375), message(500)]], ['b', [message(374), { type: 'assistant/message', time },
+      { type: 'compaction/end', data: { error: 'private' } }]], ['c', []]] as const) {
+      db.prepare('insert into ticket values(?,?)').run(id, JSON.stringify({ ended: { at: end }, assignments }))
+      if (!events.length) continue
+      const folder = join(root, 'day', 'worker-' + id)
+      mkdirSync(folder, { recursive: true })
+      writeFileSync(join(folder, 'session.zstd'), zstdCompressSync(Buffer.from(events.map(e => JSON.stringify(e)).join('\n'))))
+    }
+    db.close()
+    const out = execFileSync('python3', ['-I', 'scripts/oncall-rounds', path, root, '--review-window', '1000'], { encoding: 'utf8' })
+    expect(out).not.toContain('private')
+    expect(JSON.parse(out)).toMatchObject({ tickets: 3, measured: 1, missingSessions: 1, thresholdTokens: 375, candidates: [
+      { position: 2, tokens: null, highInputs: 0, compactionFailures: 1, reasons: expect.arrayContaining(['check_usage_coverage']) },
+      { position: 1, tokens: 877, highInputs: 2, highInputTokens: 875, peakInput: 500, priorEvidence: 1, priorGaps: 1,
+        reasons: ['review_long_context', 'review_unresolved_checks', 'review_prior_evidence'] },
+    ] })
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})

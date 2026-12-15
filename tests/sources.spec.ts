@@ -375,7 +375,7 @@ describe('feishu source', () => {
     await backfillChat(h, 'oc_team', false, iso(0), iso(61), signal)
     expect(reads[34]).toEqual(['oc_team', Date.parse(iso(50))])
     expect(reads[35]).toEqual(['omt_32', Date.parse(iso(0))])
-    expect(reads.at(-1)).toEqual(['omt_0', Date.parse(iso(0))])
+    expect(reads[36]).toEqual(['omt_0', Date.parse(iso(0))])
     expect(h.store.get(KV.feishu.sync('oc_team'))?.retries).toBe(0)
     h.store.close()
   })

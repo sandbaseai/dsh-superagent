@@ -25,18 +25,22 @@
         description: dsh-superagent 的执行器 Session 专用，不供手动选择。前台命令超 5 秒转入后台，只含执行工作所需的工具。
         order: 90
         plugins:
-          - id: persona
+          - &worker-persona
+            id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: You are a coding agent powered by the {{model}} model.
-          - id: agent-instructions
+          - &worker-agent-instructions
+            id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
               maxBytes: 65536
-          - id: time-context
+          - &worker-time-context
+            id: time-context
             name: '@deepseek-ai/dsh-time-context'
           # A foreground command waits at most 5 s, then the shell tool moves it to a background job.
-          - id: shell
+          - &worker-shell
+            id: shell
             name: cordis:group
             group: true
             isolate:
@@ -60,21 +64,26 @@
               - id: tool-pwsh
                 name: '@deepseek-ai/dsh-tool-pwsh'
                 disabled: !!js process.platform !== 'win32'
-          - id: tool-fs
+          - &worker-tool-fs
+            id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
-          - id: tool-fs-search
+          - &worker-tool-fs-search
+            id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:
               sampleOverCapGlobResults: false
           # A wait for a job ends after 5 s too; the job's end wakes the worker with its result.
-          - id: tool-jobs
+          - &worker-tool-jobs
+            id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
             config:
               waitTimeoutMs: 5000
               maxWaitTimeoutMs: 5000
-          - id: skill-filesystem
+          - &worker-skill-filesystem
+            id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
-          - id: tool-skill
+          - &worker-tool-skill
+            id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
           - id: compaction
             name: cordis:group
@@ -93,7 +102,8 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
-          - id: delegation
+          - &worker-delegation
+            id: delegation
             name: cordis:group
             group: true
             isolate:
@@ -109,15 +119,58 @@
                   modelSelection: true
                   modelDiscovery: true
                   agentPreset: standard
-          - id: tool-todo
+          - &worker-tool-todo
+            id: tool-todo
             name: '@deepseek-ai/dsh-tool-todo'
             config:
               allowParallelInProgress: true
-          - id: tool-web
+          - &worker-tool-web
+            id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
             config:
               fetch: false
               searchTimeoutMs: 60000
+    - id: dsh-superagent-worker-trial-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dsh-superagent-worker-trial
+        name: dsh-superagent 灰度执行器
+        description: 仅供获选的执行器 Session 使用，工具和权限与常规执行器相同。
+        order: 92
+        plugins:
+          - *worker-persona
+          - *worker-agent-instructions
+          - *worker-time-context
+          - *worker-shell
+          - *worker-tool-fs
+          - *worker-tool-fs-search
+          - *worker-tool-jobs
+          - *worker-skill-filesystem
+          - *worker-tool-skill
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                # Leave room for new investigation steps on long-lived worker sessions.
+                config:
+                  thresholdRatio: 0.375
+                  retainRatio: 0.12
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - *worker-delegation
+          - *worker-tool-todo
+          - *worker-tool-web
     # The agent preset of the main Session (ROUTER_PRESET in src/app/sessions.ts). The worker's 5-second shell and job waits, so a command or a wait does not hold back the next candidates, and
     # only what the main Session uses: no subagents, web, file search or writes, todo list, questions to a person, presenting,
     # plan mode, plugin manager, scheduling, goals or workflows. No persona: the main Session's prompt is complete, so it has

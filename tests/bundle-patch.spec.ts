@@ -29,7 +29,7 @@ const presetOf = (rows: readonly Row[], id: string) => rows.map(row => row.confi
 it('defines the worker preset Executor Sessions run under, with a shell that moves long commands to the background', async () => {
   const rows = await patched()
   expect(rows.map(row => row.id)).toEqual(['dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-feishu', 'dsh-superagent-worker-preset',
-    'dsh-superagent-router-preset'])
+    'dsh-superagent-worker-trial-preset', 'dsh-superagent-router-preset'])
   const preset = presetOf(rows, WORKER_PRESET)
   expect(preset.id).toBe(WORKER_PRESET)
   const plugins = flat(preset.plugins)
@@ -65,9 +65,14 @@ it('defines the router preset the main Session runs under: the worker\'s 5-secon
     '@deepseek-ai/dsh-agent-instructions', '@deepseek-ai/dsh-time-context', '@deepseek-ai/dsh-compaction-basic',
     '@deepseek-ai/dsh-compaction-tool-result-pruner']) expect(named(plugins, name).length, name).toBeGreaterThan(0)
   expect(named(plugins, '@deepseek-ai/dsh-tool-fs')).toEqual([{ write: false, edit: false }])
-  // It compacts well before the window fills, as its state is in the store; the worker keeps the defaults.
+  // It compacts well before the window fills, as its state is in the store; workers retain a window-relative tail.
   expect(named(plugins, '@deepseek-ai/dsh-compaction-basic')).toEqual([{ thresholdRatio: 0.45, retainTokens: 20000 }])
-  expect(named(flat(worker.plugins), '@deepseek-ai/dsh-compaction-basic')).toEqual([undefined])
+  const trial = flat(presetOf(rows, 'dsh-superagent-worker-trial').plugins)
+  const basic = '@deepseek-ai/dsh-compaction-basic'
+  expect(named(flat(worker.plugins), basic)).toEqual([undefined])
+  expect(named(trial, basic)).toEqual([{ thresholdRatio: 0.375, retainRatio: 0.12 }])
+  const rest = (rows: Row[]) => rows.filter(row => row.name !== basic && row.id !== 'compaction')
+  expect(rest(trial)).toEqual(rest(flat(worker.plugins)))
   const names = plugins.map(row => row.name)
   for (const name of ['@deepseek-ai/dsh-tool-subagent', '@deepseek-ai/dsh-tool-subagent-control', '@deepseek-ai/dsh-tool-web', '@deepseek-ai/dsh-tool-fs-search',
     '@deepseek-ai/dsh-tool-todo', '@deepseek-ai/dsh-tool-ask-user', '@deepseek-ai/dsh-tool-present', '@deepseek-ai/dsh-plan-mode',

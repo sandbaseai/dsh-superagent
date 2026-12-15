@@ -288,7 +288,9 @@ export async function backfillChat(ctx: SourceContext, chatId: string, direct: b
   // Rotate by attempt time, including failures. Reserve one retry without starving untouched topics.
   ids.sort((a, b) => (progress[a]!.attempted ?? '').localeCompare(progress[b]!.attempted ?? ''))
   const retry = ids.find(id => progress[id]!.failed)
-  const batch = retry ? [...ids.filter(id => id !== retry).slice(0, TOPIC_BATCH - 1), retry] : ids
+  // The wall-clock budget can expire well before the last slot. Keep the oldest retry near the front.
+  const batch = retry ? ids.filter(id => id !== retry) : ids
+  if (retry) batch.splice(1, 0, retry)
   const deadline = Date.now() + 25_000
   let firstError: unknown
   for (const id of batch.slice(0, TOPIC_BATCH)) {
