@@ -4,7 +4,7 @@
  * its repeated firings and its recovery share an alert Thread.
  */
 import { createHash } from 'node:crypto'
-import { liveTicket, type Ticket, type Trigger } from '../core/index.ts'
+import { liveTicket, type Ticket, type Trigger } from '../core/model.ts'
 
 export interface FeishuAlert {
   kind: 'prometheus' | 'cloud-monitor' | 'cls' | 'fallback-page' | 'tencent'

@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Convert worker sessions to offline tool traces. No prompts, paths, shell arguments, responses or stable IDs leave the host."""
+import argparse
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+
+
+def fingerprint(table, value):
+    digest = hashlib.sha256(value.encode()).digest()
+    return table.setdefault(digest, len(table))
+
+
+def observation(tool, message):
+    """Only retain coarse evidence about the shape of complete direct responses."""
+    if message.get('isError'):
+        return 'error'
+    body = message.get('content')
+    if isinstance(body, list) and len(body) == 1 and isinstance(body[0], dict):
+        body = body[0].get('text')
+    if not isinstance(body, str):
+        return 'unknown'
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return 'unknown'
+    if not isinstance(data, dict):
+        return 'unknown'
+    if tool == 'cls' and data.get('view') == 'count':
+        if data.get('error') == 'CLS page count unavailable':
+            return 'error'
+        if (set(data) - {'view', 'from', 'to', 'pageRows', 'listOver', 'evidenceId', 'nextCheck'}
+                or type(data.get('pageRows')) is not int or not 0 <= data['pageRows'] <= 1000
+                or type(data.get('from')) is not int or type(data.get('to')) is not int or data['from'] >= data['to']
+                or type(data.get('listOver')) is not bool):
+            return 'unknown'
+        if not data['listOver']:
+            return 'partial'
+        return 'nonempty' if data['pageRows'] else 'empty'
+    if tool == 'check':
+        if data.get('error') == 'check unavailable':
+            return 'error'
+        if (data.get('source') in ('db', 'cls', 'prom') and type(data.get('samples')) is int and data['samples'] >= 0
+                and (not data['samples'] or type(data.get('value')) in (float, int))):
+            return 'aggregate' if data['samples'] else 'empty'
+        return 'unknown'
+    error = data.get('error')
+    if error:
+        if tool in ('cls', 'monitor', 'cdb') and isinstance(error, dict) and error.get('code') and 'message' in error:
+            return 'error'
+        if tool == 'prom' and data.get('status') == 'error' and 'httpStatus' in data:
+            return 'error'
+        if tool == 'db' and isinstance(error, str) and 'seconds' in data:
+            return 'error'
+        return 'unknown'
+    if data.get('truncated'):
+        return 'partial'
+    if tool == 'kube' and type(data.get('exitCode')) is int and isinstance(data.get('stdout'), str) and isinstance(data.get('stderr'), str):
+        if data['exitCode'] != 0:
+            return 'error'
+        if data['stderr'].strip():
+            return 'partial'
+        return 'nonempty' if data['stdout'].strip() else 'empty'
+    if tool == 'cls' and isinstance(data.get('results'), list):
+        if data.get('listOver') is True and isinstance(data.get('analysis'), list):
+            return 'aggregate' if data['analysis'] else 'empty'
+        if data.get('listOver') is not True or any(
+                not isinstance(row, dict) or row.get('truncated') for row in data['results']):
+            return 'partial'
+        return 'nonempty' if data['results'] else 'empty'
+    if tool == 'prom' and data.get('status') == 'success' and isinstance(data.get('result'), list):
+        if data.get('warnings'):
+            return 'partial'
+        return 'nonempty' if data['result'] else 'empty'
+    if tool == 'db' and type(data.get('rowCount')) is int and data['rowCount'] >= 0:
+        if not isinstance(data.get('rows'), list) or len(data['rows']) != data['rowCount']:
+            return 'partial'
+        return 'nonempty' if data['rowCount'] else 'empty'
+    return 'unknown'
+
+
+def project(lines, counts, classify=False, window=None, accounting=False):
+    """Assign query/result numbers independently within each ticket. Never emit raw values or their hashes."""
+    calls, queries, responses = {}, {}, {}
+    steps, observations, elapsed = [], [], []
+    usage = Counter()
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            if accounting:
+                usage['incomplete'] += 1
+            counts['unreadable_lines'] += 1
+            continue
+        if window:
+            at = event.get('time')
+            if type(at) is not int:
+                if accounting and event.get('type') in ('assistant/message', 'tool/call', 'tool/result'):
+                    usage['incomplete'] += 1
+                counts['untimed'] += 1
+                continue
+            if not window[0] <= at < window[1]:
+                continue
+        data = event.get('data') or {}
+        kind = event.get('type')
+        if window and kind == 'tool/call' and data.get('name') == 'orchestrator_report':
+            if accounting:
+                usage['reportSeen'] = 1
+            counts['reportCutoffs'] += 1
+            break
+        if kind == 'assistant/message':
+            measured = data.get('usage') if isinstance(data.get('usage'), dict) else {}
+            if accounting:
+                usage['messages'] += 1
+                usage['pricedMessages'] += int(any(k in obj for obj in (data, measured) for k in ('cost', 'costMicros', 'totalCost')))
+            for name in ('inputTokens', 'outputTokens'):
+                tokens = measured.get(name, None if accounting else 0)
+                if accounting and (type(tokens) is not int or tokens < 0):
+                    usage['incomplete'] += 1
+                if type(tokens) is int and tokens >= 0:
+                    usage[name] += tokens
+        if kind == 'tool/call':
+            usage['calls'] += 1
+            if data.get('name') != 'bash':
+                continue
+            try:
+                args = json.loads(data['arguments'])
+            except (KeyError, ValueError, TypeError):
+                continue
+            cmd = args.get('command') if isinstance(args, dict) else None
+            if not isinstance(cmd, str):
+                continue
+            match = re.match(r'^\s*(?:[\w./-]+/)?dsh-oncall\s+(check|cls|prom|monitor|db|kube|grafana|cdb)\b', cmd)
+            if match and data.get('callId'):
+                calls[data['callId']] = (match[1], fingerprint(queries, cmd), data.get('turn'))
+        if kind == 'tool/result':
+            msg = data.get('message') or {}
+            usage['errors'] += int(bool(msg.get('isError')))
+            call = calls.pop(msg.get('toolCallId'), None)
+            if call:
+                tool, query, turn = call
+                if classify:
+                    observations.append(observation(tool, msg))
+                    if window:
+                        elapsed.append(event['time'] - window[0])
+                result = json.dumps(msg.get('content'), sort_keys=True)
+                steps.append([tool, query, fingerprint(responses, result), bool(msg.get('isError')), turn if type(turn) is int else None])
+    if accounting:
+        usage['unpaired'] = len(calls)
+    counts['unpaired_queries'] += len(calls)
+    counts.update(usage)
+    trace = dict(usage=usage, steps=steps)
+    if classify:
+        trace['observations'] = observations
+        if window:
+            trace['elapsedMs'] = elapsed
+    return trace
+
+
+def read_workers(sessions, ids, counts, classify=False, windows=None, accounting=False):
+    wanted = {f'worker-{key}': key for key in ids}
+    counts['tickets'] = len(wanted)
+    folders = sorted(sessions.glob('*/worker-*'))
+    occurrences = Counter(folder.name for folder in folders)
+    for folder in folders:
+        if folder.name not in wanted or folder.is_symlink():
+            continue
+        if accounting and (folder.parent.is_symlink() or occurrences[folder.name] != 1):
+            continue
+        paths = sorted(folder.glob('session*.zstd'))
+        if not paths or any(p.is_symlink() or not p.is_file() for p in paths):
+            continue
+        # Treat a failed decompression as missing data, never a successful empty investigation.
+        try:
+            output = subprocess.run(['zstd', '-dc', '--', *paths], capture_output=True, check=True, timeout=30).stdout
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            counts['read_failures'] += 1
+            continue
+        key = wanted.pop(folder.name)
+        yield key, project(output.splitlines(), counts, classify, windows[key] if windows else None, accounting)
+    counts['missing'] = len(wanted)
+
+
+def context_counts(lines, start_ms, end_ms, timed_out, matches):
+    """Count only timed events. A recovery is a successful compaction after failures in the same session."""
+    totals = Counter()
+    streak = 0
+    cards = 0
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            totals['invalidLines'] += 1
+            continue
+        if not isinstance(event, dict) or type(event.get('time')) is not int:
+            totals['untimed'] += 1
+            continue
+        if not start_ms <= event['time'] < end_ms:
+            continue
+        data = event.get('data')
+        if not isinstance(data, dict):
+            continue
+        kind = event.get('type')
+        totals['events'] += 1
+        if kind == 'user/message':
+            source = data.get('source')
+            if not isinstance(source, dict) or not (source.get('kind') == 'dsh-superagent' or
+                                                    (source.get('kind') == 'plugin' and source.get('plugin') == 'dsh-superagent')):
+                continue
+            content = data.get('content')
+            if not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict):
+                continue
+            try:
+                item = json.loads(content[0].get('text', ''))
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if isinstance(item, dict) and item.get('kind') == 'candidate':
+                batch = item.get('batch')
+                for trigger in [item, *(batch if isinstance(batch, list) else [])]:
+                    value = trigger.get('trigger_id') if isinstance(trigger, dict) else None
+                    if isinstance(value, str) and value in timed_out:
+                        matches['seen'].add(value)
+                        if streak >= 3:
+                            matches['duringStall'].add(value)
+                cards += 1
+                if streak >= 3:
+                    totals['cardsDuringStall'] += 1
+                    totals['explicitDuringStall'] += int(item.get('strength') == 'explicit')
+                totals['candidateCards'] += 1
+                totals['explicitCards'] += int(item.get('strength') == 'explicit')
+                totals['peakCardsBetweenAnswers'] = max(totals['peakCardsBetweenAnswers'], cards)
+        elif kind == 'llm/retry':
+            totals['modelRetries'] += 1
+            failure = data.get('failure')
+            if isinstance(failure, dict):
+                if failure.get('status') == 429:
+                    totals['rateLimitRetries'] += 1
+                elif 'budget_exceeded' in (failure.get('code'), failure.get('type')):
+                    totals['budgetRetries'] += 1
+        elif kind == 'assistant/message':
+            if data.get('interrupted') is True:
+                totals['interrupted'] += 1
+            else:
+                cards = 0
+            usage = data.get('usage')
+            if not isinstance(usage, dict):
+                totals['missingUsage'] += 1
+                continue
+            for field in ('inputTokens', 'outputTokens'):
+                if type(usage.get(field)) is int and usage[field] >= 0:
+                    totals[field] += usage[field]
+                    if field == 'inputTokens':
+                        totals['measuredInputs'] += 1
+                        totals['peakInputTokens'] = max(totals['peakInputTokens'], usage[field])
+                else:
+                    totals['missing' + field[0].upper() + field[1:]] += 1
+        elif kind == 'tool/result':
+            message = data.get('message')
+            if not isinstance(message, dict) or message.get('content') is None:
+                totals['missingToolContent'] += 1
+                continue
+            content = json.dumps(message['content'], ensure_ascii=False, separators=(',', ':'))
+            totals['toolResults'] += 1
+            totals['toolContentBytes'] += len(content.encode('utf-8', errors='replace'))
+        elif kind == 'compaction/end':
+            if data.get('error'):
+                streak += 1
+                totals['compactionFailures'] += 1
+                error = str(data['error'])[:4096]
+                if re.search('context (?:overflow|length)|too long|maximum context', error, re.I):
+                    totals['overflowFailures'] += 1
+                elif re.search(r'\b429\b|credits|usage limit|rate.?limit|quota', error, re.I):
+                    totals['rateOrCreditFailures'] += 1
+                else:
+                    totals['otherFailures'] += 1
+                if streak == 3:
+                    totals['stalls'] += 1
+            else:
+                totals['compactions'] += 1
+                if streak:
+                    totals['recoveries'] += 1
+                    if streak >= 3:
+                        totals['stallRecoveries'] += 1
+                streak = 0
+    if streak:
+        totals['endedWithFailure'] += 1
+    return totals
+
+
+def context_report(database, sessions, start, end):
+    """Use database membership, not an arbitrary session-name prefix, to identify managed roles."""
+    with sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True) as db:
+        db.execute('pragma query_only=on')
+        db.execute('begin')
+        meta = {key: json.loads(raw) for key, raw in db.execute("select key,value from kv where key in ('master-id','master-rotation')")}
+        timeouts = {row[0] for row in db.execute('''select t.id from trigger t
+                    join disposition p on t.id=p.id join decision d on d.id=json_extract(p.value,'$.decisionId')
+                    where t.at >= ? and t.at < ? and json_extract(t.value,'$.meta.alert') is not null
+                    and json_extract(d.value,'$.kind')='unavailable' and exists (
+                        select 1 from json_each(d.value,'$.reason') r where json_extract(r.value,'$.code')='timeout'
+                        and coalesce(json_extract(r.value,'$.triggerId'),t.id)=t.id)''', (start, end))}
+        rotation = meta.get('master-rotation') or {}
+        masters = {meta.get('master-id'), rotation.get('from'), rotation.get('to')} - {None, ''}
+        workers = {'worker-' + row[0] for row in db.execute("""select id from ticket where json_extract(value,'$.createdAt') < ?
+                   and coalesce(json_extract(value,'$.ended.at'), ?) >= ?""", (end, end, start))}
+    bounds = [round(datetime.fromisoformat(t.replace('Z', '+00:00')).timestamp() * 1000) for t in (start, end)]
+    roles = {'router': masters, 'worker': workers}
+    report = {}
+    folders = {}
+    # Older manual rotations may predate the rotation record. Require the exact configured base and DSH rotation suffix.
+    bases = {re.sub(r'-r[0-9]{8,12}$', '', name) for name in masters}
+    for folder in sessions.glob('*/*'):
+        if re.sub(r'-r[0-9]{8,12}$', '', folder.name) in bases:
+            masters.add(folder.name)
+        if folder.name in masters or folder.name in workers:
+            folders.setdefault(folder.name, []).append(folder)
+    for role, names in roles.items():
+        counts = Counter(expected=len(names))
+        matched = {'seen': set(), 'duringStall': set()}
+        for name in sorted(names):
+            matches = folders.get(name, [])
+            if len(matches) != 1 or matches[0].is_symlink() or matches[0].parent.is_symlink():
+                counts['missingOrAmbiguous'] += 1
+                continue
+            paths = sorted(matches[0].glob('session*.zstd'))
+            if not paths or any(p.is_symlink() or not p.is_file() for p in paths):
+                counts['missingOrAmbiguous'] += 1
+                continue
+            with subprocess.Popen(['zstd', '-dc', '--', *paths], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+                hits = {key: set() for key in matched}
+                batch = context_counts(process.stdout, *bounds, timeouts if role == 'router' else (), hits)
+            if process.returncode:
+                counts['unreadable'] += 1
+                continue
+            for key in matched:
+                matched[key].update(hits[key])
+            counts['read'] += 1
+            counts['active'] += int(batch['events'] > 0)
+            for metric in ('peakInputTokens', 'peakCardsBetweenAnswers'):
+                counts[metric] = max(counts[metric], batch.pop(metric, 0))
+            counts.update(batch)
+        if role == 'router':
+            counts.update(timeoutAlerts=len(timeouts), timeoutAlertsOnCards=len(matched['seen']), timeoutAlertsDuringStall=len(matched['duringStall']))
+        report[role] = counts
+    return dict(start=start, end=end, roles=report)
+
+
+def collect(database, sessions, start, end):
+    counts = Counter()
+    with sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True) as db:
+        db.execute('pragma query_only=on')
+        rows = db.execute("""select id from ticket where json_extract(value,'$.createdAt') >= ?
+                           and json_extract(value,'$.createdAt') < ? order by id""", (start, end)).fetchall()
+    traces = [trace for _, trace in read_workers(sessions, [row[0] for row in rows], counts)]
+    return dict(start=start, end=end, counts=counts, traces=traces)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('database', type=Path)
+    parser.add_argument('sessions', type=Path)
+    parser.add_argument('--end', help='UTC endpoint of a matching 14-day snapshot')
+    parser.add_argument('--context', action='store_true', help='only aggregate main and worker context usage inside the window')
+    args = parser.parse_args()
+    now = datetime.strptime(args.end, '%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=timezone.utc) if args.end else datetime.now(timezone.utc)
+    bounds = [t.isoformat(timespec='milliseconds').replace('+00:00', 'Z') for t in (now-timedelta(days=14), now)]
+    run = context_report if args.context else collect
+    print(json.dumps(run(args.database, args.sessions, *bounds), separators=(',', ':')))

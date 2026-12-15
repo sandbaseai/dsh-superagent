@@ -400,7 +400,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
 | `src/client/overview.tsx` | The overview |
-| `src/client/live.tsx` | The live view: Sources, Router and worker slots as linked cards, the state in one sentence, and the trace of the latest Ticket, polled every 2 seconds |
+| `src/client/live.tsx` | The live view: Sources, Router and worker slots as linked cards, the state in one sentence, and the trace of the latest Ticket and usage for up to ten recently ended Tickets with valid token counts for every observed answer, excluding missing and partial records from the average, polled every 2 seconds |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/schedule.tsx` | The Schedule status, with each job's next and recent runs and a run by hand, and the scheduled jobs settings |
 | `src/client/memory.tsx` | The Memory page: notes by scope, which a person adds, edits, pins and deletes |
@@ -467,6 +467,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh` |
 | `tests/deploy-script.spec.ts` | `scripts/dsh-superagent-deploy` in a checkout with a bare origin, a stub `pnpm` and a stub service: deploy through a trial build in a worktree, nothing to do, dry run, refusals, a failed build that keeps the service, a service that does not stop, and a failed start that restores the code, and the database only when the schema changed |
+| `tests/oncall-cost.spec.ts` | Private worker usage projection, settlement coverage, error bounds and independent cost evaluation |
+| `tests/oncall-qa.spec.ts` | Committed impact analysis, independent review evidence and measurement coverage |
+| `tests/oncall-replay.spec.ts` | Read-only SQLite snapshot, removal of private data, resumed assignments, deterministic repeat-window comparisons, frozen tool results and paired scoring via `scripts/oncall-evaluate` |
+| `tests/oncall-review.spec.ts` | Offline reviewer worksheet, private file creation, draft validation, split conflicts and scoring label export |
 | `tests/oncall.spec.ts` | `scripts/dsh-oncall`: the config file checks, the kubectl read policy against a stub `kubectl`, the CLS SearchLog, Cloud Monitor and TencentDB signatures, action and range limits and SQL masking, the db read-only checks against stub kubectl and mysql, the Prometheus read endpoints, auth and range caps, and the Grafana allow list against local servers |
 | `tests/oncall-digest.spec.ts` | `scripts/oncall-digest`: the order and filters of the changes it lists against a stub `dsh-oncall prom`, what it sends through a stub lark-cli, and the config checks |
 | `tests/oncall-fix.spec.ts` | `scripts/oncall-fix` against a fake SandBase Agents API, a fake management API and a stub lark-cli: one fix Session per ticket with the configured gateway, review rounds that send the blockers back to the fix Session, approval, the hand-overs to a person, the merge, and the release of a merged fix by a Session with the repository cloned: tag, dispatch, the run's result, a merge already released, and a retry that reuses its tag |

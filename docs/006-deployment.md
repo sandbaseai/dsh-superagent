@@ -297,3 +297,191 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 | The log says the plugin is incompatible with the running dsh | Install a DeepSeek Harness version within the `engines.dsh` range |
 | The panel shows "Failed to load plugins" after a DeepSeek Harness upgrade | Restart the running instance |
 | Nothing happens after a mention | Check that the author is on the Source's allowed list, the Source is on, and processing is not paused. On GitHub, a mention added by editing an Issue's body is not received; mention the agent in a comment |
+
+## Offline alert screening comparison
+
+Run the snapshot on the machine holding the orchestrator database. Use a private output directory outside the checkout. The default prints aggregate counts only. `--histories` adds per-thread relative times, decision categories, recovery flags and worker intervals. Keep those files private even though the export omits identifiers and message content. The database connection is read-only. The time window covers the past 14 days by default, in UTC.
+
+```sh
+umask 077
+python3 scripts/oncall-snapshot /path/to/orchestrator.sqlite --days 14 --histories > /private/path/window.json
+node --experimental-strip-types scripts/oncall-replay.mjs /private/path/window.json 6 3
+```
+
+The replay separates baseline disagreements (`differences`) from changes on events that matched the historical screen (`changedWithHistoryMatch`). Its `review` queue selects up to four distinct threads per category, without reusing a thread across categories. These examples cover reconstruction mismatches, unavailable firing and recovery events, changed and unchanged decisions. Group and event numbers refer only to that snapshot. This targeted sample has no verified incident labels and cannot measure diagnostic accuracy.
+
+The two numbers are the original and proposed repeat windows in hours (0 disables suppression of recently analysed alerts). The runner calls the same Feishu screening function twice with frozen inputs. It has no delivery, model, shell or live data adapter. `changed` identifies the group and event index in this snapshot. `assess` means the alert would pass this one screen. It does not predict ticket creation. `unavailable` counts how those historical events screen under the baseline.
+
+Treat the comparison as an estimate. The snapshot approximates each period on a reopened ticket from assignment boundaries and recorded trigger inputs; prior subscriptions, decision-time delays and policy changes may not be recoverable. `historicalDifferences` counts baseline mismatches excluding unavailable decisions. Check those differences before changing a policy. Neither a thread nor a timeout equals one missed incident. First stored report latency measures the earliest surviving assignment report from ticket creation, not delivery to the chat. Final closure includes reopenings. A completed ticket does not prove a correct diagnosis.
+
+For a 14-day snapshot, use `python3 scripts/oncall-traces /path/to/orchestrator.sqlite /path/to/sessions --end <snapshot-end>` on the same host with zstd installed. Redirect output to a private file. This reads the stored worker sessions for tickets created in that interval, including later turns if the ticket was resumed. It excludes subagents and the router. Each trace has independent query and response numbers in order of first appearance. Steps are [tool family, query number, response number, error flag, turn]. Only direct bash calls starting with dsh-oncall and a recognized query command are paired. Token totals are reported usage, not billed costs. A repeated query may be a valid refresh. The absence of exact repeats cannot rule out unproductive variations.
+
+### Check context pressure and retained requests
+
+Run `python3 -I scripts/oncall-traces /path/to/orchestrator.sqlite /path/to/sessions --context --end <snapshot-end>` on the source host. The output contains aggregate counters only. Check `expected`, `read`, `active`, `missingOrAmbiguous` and `unreadable` before interpreting them. Absent counters mean zero recorded observations. The worker cohort includes earlier tickets still open at the start. The router cohort includes the current main ID, its latest recorded rotation and matching historical rotation names. Subagents are excluded. Only events timestamped within the 14-day window contribute to usage. Untimed entries are counted separately.
+
+- Input and output tokens are reported usage. Tool content bytes measure compact JSON encoded as UTF-8. These measures cannot establish billed cost.
+- A stall starts on the third consecutive failed compaction in the same Session. A later successful compaction in that Session counts as recovery. Replacing a Session starts a separate series. Matches for overflow and rate limits are based on error text.
+- The peak counts delivered candidate cards between uninterrupted assistant messages, including the initial and final intervals. It cannot measure inbox depth. Timeout counts use distinct alert trigger IDs from the current decision records, joined to the primary and batched triggers of delivered cards. A match during a stall does not establish causality.
+
+### Link pre-report observations to alerts
+
+Run both scripts from the same checkout on the host holding the logs. Use the previous snapshot's exact UTC endpoint to retain its window. Omit `--fixes` when there is no local fix ledger.
+
+```sh
+umask 077
+python3 scripts/oncall-snapshot /path/to/orchestrator.sqlite --end <snapshot-end> --histories --sessions /path/to/sessions --fixes /path/to/oncall-fix.json > /private/path/joined.json
+node --experimental-strip-types scripts/oncall-replay.mjs /private/path/joined.json 6 3
+```
+
+In this mode each case has zero-based [group, event] references for alert triggers in the original batch and separate later inputs. Context-only subscriptions are excluded. Worker traces start at ticket creation and stop at the earliest of the first report tool call (including an attempted progress report), the first surviving report timestamp and the window end. Untimed events are excluded. Session files and the optional fix ledger are read separately from SQLite. Keep the exact joined file for comparisons, since later ticket updates can change reconstruction even for a fixed window.
+
+The investigation queue selects up to 20 reported alert tickets with paired queries and no shared recorded threads among selected tickets. Sampling favors human follow-ups, linked fixes, multiple tool families, sparse evidence and single-tool cases. A follow-up can be a question. Verification categories describe the ledger at export time and may postdate the incident. Keep these fields out of model inputs. No field certifies a root cause. Missing sessions are null, and unknown responses include transformed shell output. Nonempty results describe payload shape only. An aggregate can count zero matching events. Use the queue for human review before scoring, and review shared incidents across threads before assigning a holdout.
+
+### Audit the frozen tool results and compare decisions
+
+```sh
+python3 scripts/oncall-evaluate /private/path/joined.json
+python3 scripts/oncall-evaluate /private/path/joined.json --compare /private/path/labels.json /private/path/before.json /private/path/after.json > /private/path/comparison.json
+```
+
+Use a joined snapshot that includes `trace.elapsedMs`. The first command replays each recorded lookup and checks the response ordinal and category. It prints counts and the SHA-256 of the exact snapshot bytes. The second command scores **previously recorded** decisions. It runs no model, shell, network client or live adapter. Neither command supplies raw evidence to a model. Keep all files private. Use the same model version, cost unit, input cases, token cap and action cap for both runs. Model and usage fields are supplied by the run recorder and require independent verification.
+
+Use the audit digest for the `snapshot` field in each file. Example reference file using synthetic ordinals only:
+
+```json
+{"snapshot":"DIGEST","rows":[{"ticket":0,"source":"human","split":"dev","incident":2,"decision":"escalate","cause":3,"evidence":[["cls",0,1]]}]}
+```
+
+A reviewer assigns incident and cause numbers consistently across cases, using a human review (`human`) or an independent incident report (`postmortem`). Keep those judgments separate from run inputs. A ticket number indexes the joined cases from zero. Each evidence triple specifies a tool, ticket-local query number and recorded response number. Only populated or aggregate responses qualify for a reference, and their relevance still needs human review. An unknown cause is null and excluded from the known-cause denominator. An empty evidence array is allowed for unknown causes. A shared incident or recorded thread cannot span dev and holdout sets.
+
+Each decision file uses this format:
+
+```json
+{"snapshot":"DIGEST","model":"example-v1","budget":{"actions":5,"tokens":500},"rows":[{"ticket":0,"cluster":7,"decision":"escalate","cause":3,"actions":[{"tool":"cls","query":0},{"tool":"cls","query":0}],"citations":[1],"tokens":340,"elapsedMs":4500,"costMicros":120}]}
+```
+
+Use investigate, ignore or escalate. Predicted cluster numbers are local to the run. Pairwise false and missed merges are counted within each split. Citations index actions from zero. Repeated queries consume their recorded results in order and advance the simulated clock to at least the recorded return time. Missing reads return unmatched. Feishu, GitHub, release and write actions use the lower-case names feishu, github, release and write. They always return blocked, even on a valid case. All other unsupported actions are unmatched. Arbitrary action fields are never echoed or executed. Reported elapsed milliseconds and cost in millionths of the chosen currency come from measured runs, separately from the simulated clock. Leave an evaluation pending if these measurements or independent references are unavailable. A correct cause code with unsupported evidence is counted separately under unsupportedClaim. Inspect blocked actions, missed escalations and groupingFailures before considering a rollout.
+
+### Prepare private review batches and draft corrections
+
+For a new benchmark, run the joined snapshot command with a fixed `--end`, `--histories`, `--sessions` and `--review-only`. Keep the same optional fixes input throughout. The review snapshot binds the window, a single SHA-256 of the ordered ticket list and all ordered cases. It omits operational summaries and histories that may change after a ticket reopens. Keep the full snapshot separately for operational analysis. Do not mix full and review-only digests or add pilot targets to a review snapshot.
+
+Use `--link-days 14` on both review and pilot exports to look back another 14 days for historical links. The optional range is 1–90 days. A ticket created within the combined interval can link several alert threads through its origin and non-context inputs. Only the component ordinal and lookback start are added to the current cases and snapshot. The selected tickets and order stay fixed. Any component touching development in the 100-case selection goes to development, including in its initial 20-case worksheet. Inspect remaining holdout coverage before recording runs. Older links outside the interval, missing records and separate threads for the same incident still need independent review.
+
+When creating a source-host index later, repeat the same export including the same lookback with `--expect-review DIGEST --review-index /private/path/tickets.json`. Copy DIGEST from the frozen review worksheet. A mismatch stops the export before file creation. If cases or ticket order have changed, preserve the old batch and start a fresh review. The order digest is private and does not authenticate a reviewer.
+
+After completing 20 cases, open a blank 100-case worksheet generated from exactly the same snapshot and import the first 20 exported labels. The worksheet checks ticket order, splits, evidence and field formats before applying any changes. Save a new 100-case draft for subsequent work. Keep the original 20 labels separately and reconcile changes before acceptance. Drafts only resume their own batch size.
+
+Run `python3 -I scripts/oncall-review /private/path/joined.json /private/path/review.html --batch 20` for an offline Chinese reviewer worksheet. Use 100 for the expanded set. The output must be a new file. It includes ticket ordinals, split assignments, tool response categories and relative times. It omits message content, earlier decisions, sampling reasons and later outcomes. The page does not persist edits automatically. Save a draft before closing and import it into the matching worksheet to resume. Browser downloads may default to a shared directory. Choose a protected location for both drafts and final labels.
+
+Consult independent records before entering decisions or selecting evidence. Do not change incident identifiers to clear a split conflict. Resolve the sampling issue before scoring. Exported labels follow the paired comparison format. The worksheet checks completeness, but cannot verify reviewer identity or the truth of a judgment.
+
+To let authorized reviewers find original tickets, optionally add `--review-index /private/path/tickets.json` to the joined snapshot command **on the source host**. Use a new path under a private directory. This creates a separate owner-only file containing the original ticket IDs in case order. Keep it on that host. Never commit it, attach it to a run or send it to the model. The normal snapshot still omits identifiers. Check that the index and review batch have the same snapshot digest before looking up `tickets[row.ticket]`. Re-exporting later may produce different data. Never map an older batch by position alone.
+
+```sh
+umask 077
+python3 -I scripts/oncall-evaluate /private/path/joined.json --prepare 20 > /private/path/review20.json
+python3 -I scripts/oncall-evaluate /private/path/joined.json --prepare 100 > /private/path/review100.json
+python3 -I scripts/oncall-evaluate /private/path/joined.json --suggest > /private/path/candidates.json
+```
+
+The first 20 repeat the investigation queue when enough cases exist. Expansion prioritizes errors and retrievable evidence, then adds examples sharing threads for grouping review. Counts describe targeted sampling, not population rates. The review file contains a blank `rows` reference template and a private `review` guide. The latter exposes outcomes and selection criteria, so exclude it from model inputs. The `available` triples only identify possible evidence. A human must check its meaning and relevance. Never infer a diagnosis from a follow-up, fix proposal, empty result or successful query alone.
+
+A component links tickets through any shared original or attached thread, even via unselected tickets. Every fifth new component is reserved for evaluation. Reviewers assign independent incident IDs and verify that no incident crosses sets. A component is not a confirmed incident. If different components turn out to describe one incident across sets, exclude the contaminated benchmark from acceptance and rebuild the split before comparing. Keep unseen cases separate from rule development.
+
+Fill `rows` as described above. Use `--compare LABELS BASELINE CANDIDATE --batch 100` (or 20) to require the complete prepared batch with its original split. Missing labels are rejected. Examine `regressions` for newly missed decisions, evidence, causes, blocked or unmatched actions and grouping errors even if overall totals improve. Check time, cost, absolute failure counts and coverage separately. An empty regression list grants no approval.
+
+The optional `--suggest --corrections /private/path/corrections.json` accepts reviewed corrections in this shape using synthetic case ordinals:
+
+```json
+{"snapshot":"DIGEST","rows":[{"ticket":0,"source":"human","rule":"separate_scopes","counterexample":7}]}
+```
+
+The available correction codes are `separate_scopes`, `verify_before_claim` and `check_recovery_before_closing`. Both tickets must be development cases from distinct components. Confirm reviewer identity and provenance independently. Candidate cards group examples by tool and rule. A repeated tool error proposes reviewing the query before retrying. Later populated results are counterexamples to blindly stopping, not proof of recovery. A recorded failed verification proposes rechecking the deployed fault path. Missing samples remain inconclusive. Cards are review material only. They do not write memory, grant permissions or change the running policy.
+
+### Replay recorded tools offline
+
+Use a trusted local Docker context backed by a Unix socket and a cached `python:3.14-slim` image. The first command compares two independent runs of all recorded tool calls. The second serves a single zero-based ticket ordinal.
+
+```sh
+python3 -I scripts/oncall-replay-lab /private/path/joined.json --context colima
+python3 -I scripts/oncall-replay-lab /private/path/joined.json --context colima --ticket 1 --actions 32 --deadline-ms 100000
+```
+
+The container runs without host mounts, external networking, capabilities or a writable root. The host sends only tool names, query and response ordinals, observation classes and relative times. After startup, Python audit hooks check for attempts to open files, use sockets or start subprocesses. The batch counts for blocked and unmatched requests come from injected probes.
+
+After the ready record, send one JSON object per line (4096 bytes including newline), such as `{"tool":"db","query":0}`. Each exact match consumes one recorded response in order for that key. The clock advances to the latest consumed time. An observation classified as `unknown` exists but has no usable classification. An `unmatched` action has no available recording. Neither triggers live lookup. Writes return `blocked`. A response beyond the deadline ends the session with `timeout` without revealing the result. Use the same action limit and `budget.deadlineMs` in both comparison runs.
+
+An independent recorder must handle model input, decisions, usage and the action transcript. Never pass the joined snapshot, future observations or reviewer answers to the model. This lab checks tool behavior against recorded categories. It cannot establish model quality or reproduce the original log contents.
+
+### Observe recurrences without changing delivery
+
+Run `scripts/oncall-shadow` independently of DSH. It opens the local orchestrator SQLite database read-only, reads one transaction and prints JSON. There is no model call, write to the orchestrator or outbound message. No observer runs unless invoked. Use a private output directory and keep fingerprints and event references off shared systems.
+
+```sh
+umask 077
+python3 -I scripts/oncall-shadow /path/to/store.sqlite 2026-01-01T00:00:00.000Z 2026-01-08T00:00:00.000Z --inventory > /private/path/scopes.json
+python3 -I scripts/oncall-shadow /path/to/store.sqlite 2026-01-08T00:00:00.000Z 2026-01-15T00:00:00.000Z --target "$target" --changes > /private/path/observation.json
+```
+
+Use a prior period to identify a high-volume policy. Confirm its impact and scope independently. The target is the same SHA-256 fingerprint of chat, bot and policy used by the reminder pilot. Keep it fixed through the observation. Inventory is for operator review only. Observation takes one target, with a fixed inclusive UTC start and exclusive end (milliseconds, maximum 31 days). For a prospective watch, repeat with the same start and a later end. Compare successive snapshots by event digest. Do not sum overlapping reports. Daily counts use 24-hour bins from the start. Empty bins alone cannot distinguish an outage from no traffic.
+
+The recorded disposition is the baseline. Decisions after the cutoff or missing decisions count as pending. Each comparison stays on one alert key and its matching primary thread. `returned` counts the first fresh firing suppressed as recently analysed within six hours of a recorded recovery. Ongoing notices are ineligible for that first firing. `quietReturn` would request reassessment only after at least 30 quiet minutes. The alternative `confirmedReturn` waits for the very next notice on that scope to be another suppressed firing within 15 minutes, including an ongoing notice. Previous decisions must predate the new event. Tied timestamps on one scope invalidate the sequence. Lookback includes 6 hours and 15 minutes before the start. The alternatives overlap by episode, so compare their workloads separately.
+
+`nextNotice` describes the next matching notice within 15 minutes of each possible change. It cannot influence selection. `censored` means the window ended too soon, `noNotice` means none was recorded within the interval, and `ambiguous` means the next notice was tied or unrecognized. Missing counters mean zero. The optional `changes` array uses offsets and a hash of the target fingerprint and trigger ID. It omits raw IDs and messages.
+
+Late arrivals and requeued decisions can revise retrospective counts. The observer holds historical ticket behavior fixed. An additional reassessment is neither a new ticket nor proof that a fault was missed. Review original evidence before considering any behavior change. Stopping the observer requires no routing rollback.
+
+### Review impact on a repository executor
+
+Use a trusted checkout of this tool with its development dependencies installed. In the target repository run the script with the merge base and exact PR head, both full local SHA-1 commit IDs. Save the report in a private directory. It contains repository paths.
+
+```sh
+node /trusted/scripts/oncall-qa.mjs "$base" "$head" > /private/path/impact.json
+node /trusted/scripts/oncall-qa.mjs "$base" "$head" /private/path/review.json > /private/path/results.json
+node /trusted/scripts/oncall-qa.mjs --history "$base" 20 > /private/path/history.json
+```
+
+The script reads Git objects from both trees without checking out the change or running its code. It follows relative JavaScript and TypeScript imports, including direct stylesheet imports and `.css?raw`, and looks for literal references to top-level scripts. CSS imports inside stylesheets are not followed. Review `paths`, `suggestedTests`, `noMappedTest` and `unscanned` before choosing checks. Mapping is heuristic. Dynamic imports, aliases, runtime configuration, deleted tests and non-JavaScript dependencies require separate review. Literal matches can overestimate impact. Trees with large source files or oversized command output are refused. Do not interpolate report paths into shell commands. Keep the normal CI suite.
+
+Start with `testPlan.first`. It lists every surviving changed test, then adds the test linked to the most remaining changed source paths, breaking ties by `priority`. Each entry lists its additional paths in `newlyMapped`. This is a static dependency match. It makes no claim about runtime coverage. Inspect `testPlan.removed` for deleted checks and keep `testPlan.remaining` for the next batch. Review unmapped and unscanned files separately and retain full CI.
+
+Use `priority` to order dependency matches. It counts earlier first-parent merges that changed both the test and at least one of the current production paths, looking back up to 50 merges before or at the base. Ties use shortest dependency distance, then path. Run changed tests separately even when they have no dependency match. Unavailable history reduces the usefulness of the ranking.
+
+The optional `--history TIP COUNT` mode checks 1–100 first-parent merges ending at the specified full commit ID. It reconstructs each dependency graph from the first parent only. The inputs to ranking are changed source paths outside `tests/`, excluding test files, and strictly earlier merges. Merges without such paths are marked skipped. Deleted tests are excluded. Compare `predictions` with `distanceOnly` against `expected` (modified existing tests) and inspect `missed`. The `firstFive` count measures overlap with the first five prioritized files. New tests appear separately in `added`. Renames are handled as deletion and addition. Co-edits are a proxy for relevance. They do not establish defect detection, false-positive rates or permission to reduce CI coverage.
+
+An independent reviewer should inspect the actual diff at that head, trace affected callers, record reproducible failures and propose regression cases. A different person or process must validate the review evidence. Do not count a request for changes as a confirmed defect or an approval as evidence of zero false positives. The optional local review JSON has these fields.
+
+- `base` and `head` must match the impact report. `author` and `reviewer` are distinct SHA-256 identity fingerprints from the operator.
+- `elapsedMs` is measured positive review duration. `costMicros` is a nonnegative integer in millionths of the given three-letter `currency`. Use null for both cost fields when billing is unavailable. `analysisMs` is measured separately for the local scan.
+- `findings` is an array of records. Each contains a changed `file`, a unique SHA-256 `evidence` digest of the retained finding and reproduction, and the adjudicated `outcome` of `confirmed`, `falsePositive` or `pending`.
+
+The local report validates consistency only. Verify identity, evidence, timing and billing independently. The script cannot approve, merge, send a review or change a ticket. In the on-call workflow, keep the configured review agent separate from the author. Review timestamps include polling delay. The original branch still requires explicit human authorization for merge.
+
+### Isolate worker cost and error analysis
+
+Keep the export on the trusted operator host. It reads the ticket table in SQLite read-only mode and local zstd worker sessions. The cohort is tickets created in the 14 days ending at the exclusive UTC cutoff. For each worker, accounting stops at the first recorded `orchestrator_report` tool call, including a progress report. Exclude missing, ambiguous, incomplete and unreported sessions from token totals. Unpaired direct reads also exclude that ticket from tool counts. No router, subagent, later work or provider invoice is inferred.
+
+```sh
+umask 077
+python3 -I scripts/oncall-cost-export /private/store.sqlite /private/sessions --end 2026-01-15T00:00:00.000Z > /private/usage.json
+```
+
+Optionally supply `--billing /private/settled.json` from an independently authorized billing export. Use the identical UTC interval, ticket population, worker-only cutoff and one currency. Each included ticket must have one final reconciled amount in millionths. Missing settlements stay null. Never send that ledger to the analyst. Example with fictional data follows.
+
+```json
+{"scope":"worker-before-first-report","start":"2026-01-01T00:00:00.000Z","end":"2026-01-15T00:00:00.000Z","currency":"USD","rows":[{"ticket":"example","costMicros":3400}]}
+```
+
+Give the cost analyst only the projected file and `scripts/oncall-cost`. Use a separate account with no worker, model, billing or channel credentials and no shared memory. The analyst never needs the ticket index. Ticket numbers are zero-based positions in this projection only. Keep the projection and output private. A local cached image can run the analyst with no network, persistent state or host mounts.
+
+```sh
+docker --context colima run --rm --pull=never --network=none --read-only --user=21005:21005 --cap-drop=ALL --security-opt=no-new-privileges --log-driver=none -i python:3.14-slim python3 -I -B -c "$(cat scripts/oncall-cost)" /dev/stdin < /private/usage.json > /private/analysis.json
+```
+
+Use a separate cost evaluation file. On an isolated analyst machine run `python3 -I scripts/oncall-cost /private/usage.json --review /private/cost-review.json`. The file must include `domain` equal to `cost`, `snapshot` equal to the projection SHA-256, and `rows`. Each row names a second-week `ticket`, `metric` (inputTokens, outputTokens or costMicros), boolean `anomaly`, `source` (human or settlement), and a unique SHA-256 `evidence` digest of the independent review. Include reviewed negatives and missed cases. Counts cover only reviewed rows. Verify provenance separately. Do not infer accuracy from unreviewed candidates.
+
+The second week is compared with the first. A candidate exceeds both the prior nearest-rank P95 and twice the prior lower median. Each metric needs at least 20 measured tickets and 90% coverage in each week. The report sums only observed values. A token outlier is a prompt to inspect context growth and repeated calls. Pricing fields on messages are counted for coverage only. Only a matched settlement can yield a cost candidate.
+
+Tool comparisons cover matched direct reads. The lower error bound counts explicit errors, including errors in successful shell output. The upper bound also counts partial and unknown responses. The comparison flags at least 30 reads in each week, five observed errors in the second, and a rise of at least three percentage points and 50% relative in the lower bound. When bounds overlap, classification coverage alone could explain the change. Check the affected query patterns and sample quality before drawing conclusions. No automatic spending changes, alerts or operational actions follow.

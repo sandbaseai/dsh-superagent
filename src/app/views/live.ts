@@ -71,7 +71,8 @@ export function recentEnded(view: Snapshot, ended: readonly Ticket[], done: Read
     return { id: ticket.id, title: ticket.title, source: ticket.channels[0]?.source, outcome: ticket.ended!.outcome, by: ticket.ended!.by,
       endedAt: ticket.ended!.at, took: Date.parse(ticket.ended!.at) - Date.parse(trigger?.at ?? ticket.createdAt),
       report: report && { state: report.state, summary: preview(report.summary.split('\n')[0] ?? '') },
-      ...cost ? { cost: { tokens: cost.tokens, tools: cost.tools, errors: cost.errors } } : {} }
+      ...cost && (cost.tokens != null || cost.tools || cost.errors)
+        ? { cost: { tokens: cost.tokens ?? null, tools: cost.tools, errors: cost.errors } } : {} }
   })
 }
 

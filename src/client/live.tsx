@@ -68,7 +68,7 @@ function Slot({ row, now }: { row: Row | undefined; now: string }) {
         : activity.lastAt && <span>{t('liveAgo', { time: duration(t, ms(activity.lastAt, now)) })}</span>}
       {activity.subagents > 0 && <span>{t('liveSubagents', { count: activity.subagents })}</span>}
       <span>{t('liveTools', { count: activity.tools })}{activity.errors > 0 && ` · ${t('liveToolErrors', { count: activity.errors })}`}</span>
-      {activity.tokens > 0 && <span>{t('liveTokens', { count: tokens(activity.tokens) })}</span>}
+      {activity.tokens != null && activity.tokens > 0 && <span>{t('liveTokens', { count: tokens(activity.tokens) })}</span>}
     </span>}
     <span className="dt-live-bar" title={t('liveBarHint')}><span style={{ width: `${Math.min(100, elapsed / BAR_MS * 100)}%` }} /></span>
   </li>
@@ -188,6 +188,28 @@ function DayView({ day }: { day: Day }) {
 }
 
 const OUTCOME_DOT = { completed: 'done', merged: 'done', dropped: 'idle', closed: 'warning', stopped: 'error' } as const
+const tokenCount = (value: number) => value.toLocaleString('en-US', { maximumFractionDigits: 1 })
+function RecentUsage({ recent }: { recent: Ended[] }) {
+  const { t, navigate } = usePanel()
+  const measured = recent.flatMap(item => 'cost' in item && item.cost?.tokens != null ? [{ item, ...item.cost, tokens: item.cost.tokens }] : [])
+  if (!measured.length) return <Hint>{t('usageUnavailable')}</Hint>
+  const total = measured.reduce((sum, row) => ({
+    tokens: sum.tokens + row.tokens, tools: sum.tools + row.tools, errors: sum.errors + row.errors,
+  }), { tokens: 0, tools: 0, errors: 0 })
+  const peak = measured.reduce((a, b) => a.tokens >= b.tokens ? a : b)
+  return <div className="dt-recent-usage">
+    <div className="dt-stats">
+      <strong>{t('usageCoverage', { count: measured.length, total: recent.length })}</strong>
+      <span>{t('liveTokens', { count: tokenCount(total.tokens) })}</span>
+      <span>{t('usageAverage', { count: tokenCount(total.tokens / measured.length) })}</span>
+      <span>{t('liveTools', { count: total.tools })} · {t('liveToolErrors', { count: total.errors })}</span>
+    </div>
+    {peak.tokens > 0 && <button type="button" className="dt-textlink"
+      onClick={() => navigate({ page: 'execution', id: peak.item.id })}>
+      {t('usagePeak', { count: tokenCount(peak.tokens), title: readableMarkers(t, peak.item.title) })}</button>}
+    <Hint>{t('usageScope')}</Hint>
+  </div>
+}
 function RecentRow({ item }: { item: Ended }) {
   const { t, navigate } = usePanel()
   return <li className="dt-row dt-link">
@@ -203,7 +225,7 @@ function RecentRow({ item }: { item: Ended }) {
         <span>{t('liveTookTotal', { time: duration(t, item.took) })}</span>
         {'cost' in item && item.cost && <span>{t('liveTools', { count: item.cost.tools })}{item.cost.errors > 0
           && ` · ${t('liveToolErrors', { count: item.cost.errors })}`}</span>}
-        {'cost' in item && item.cost && item.cost.tokens > 0 && <span>{t('liveTokens', { count: tokens(item.cost.tokens) })}</span>}
+        {'cost' in item && item.cost?.tokens != null && <span>{t('liveTokens', { count: tokenCount(item.cost.tokens) })}</span>}
         <When at={item.endedAt} />
       </div>
       {item.report?.summary && <div className="dt-row-quote">{item.report.summary}</div>}
@@ -261,6 +283,7 @@ export function LivePage() {
     {data.recent.length > 0 && <Section title={t('liveRecentTitle')} count={data.recent.length}
       action={<button type="button" className="dt-textlink dt-more-link"
         onClick={() => navigate({ page: 'execution', query: { filter: 'ended' } })}>{t('details')}</button>}>
+      <RecentUsage recent={data.recent} />
       <ul className="dt-list">{data.recent.map(item => <RecentRow key={item.id} item={item} />)}</ul>
     </Section>}
   </>

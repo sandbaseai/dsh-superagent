@@ -446,6 +446,8 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-live-legend > [data-part='eval']::before { background: var(--dsw-alias-brand-primary); }
 .dt-live-legend > [data-part='slot']::before { background: var(--dsw-alias-state-warn-primary); }
 .dt-live-legend > [data-part='work']::before { background: var(--dsw-alias-state-success-primary); }
+.dt-recent-usage { display: flex; align-items: flex-start; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 10px; background: var(--dsw-alias-interactive-bg-hover); font-size: 13px; line-height: 20px; }
+.dt-recent-usage .dt-textlink { text-align: start; white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
 .dt-live-day { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px 40px; }
 .dt-live-big .dt-live-muted { font-size: 12px; }
 .dt-live-hours { flex: 1 1 320px; display: flex; align-items: stretch; gap: 3px; height: 72px; }

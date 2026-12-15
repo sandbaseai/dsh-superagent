@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Serve a single ticket or audit all read traces inside a local, offline, read-only container."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+
+
+def project(trace, recordings):
+    """Strip usage, titles, labels, later reports and raw arguments before crossing the process boundary."""
+    if trace is None:
+        return None
+    result = dict(steps=[], observations=[], elapsedMs=[])
+    for tool, query, response, outcome, at in recordings(trace):
+        result['steps'].append([tool, query, response, outcome == 'error', None])
+        result['observations'].append(outcome)
+        result['elapsedMs'].append(at)
+    return result
+
+
+def isolated():
+    # This function is copied with the evaluator source into the container. No host files or shell interpolation.
+    import os
+    from oncall_frozen import FrozenTools, WRITES, audit, recordings, session
+
+    def check(ok):
+        if not ok:
+            raise ValueError()
+
+    status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
+    check(os.getuid() != 0 and int(status['CapEff'], 16) == 0 and int(status['NoNewPrivs']) == 1)
+    mounts = [line.split() for line in Path('/proc/self/mountinfo').read_text().splitlines()]
+    check([row[5].split(',')[0] for row in mounts if row[4] == '/'] == ['ro'])
+    check({path.name for path in Path('/sys/class/net').iterdir()} <= {'lo'})
+
+    denied = []
+
+    def deny(event, _args):
+        if event.startswith(('socket.', 'subprocess.', 'ctypes.', 'os.')) or event == 'open':
+            denied.append(event)
+            raise PermissionError()
+
+    sys.addaudithook(deny)
+    for name in ('open', 'socket.connect', 'subprocess.Popen', 'os.system'):
+        try:
+            sys.audit(name)
+        except PermissionError:
+            continue
+        raise ValueError()
+    denied.clear()
+    data = json.loads(sys.stdin.buffer.readline())
+    if 'trace' in data:
+        session(data['trace'], data['actions'], data['deadlineMs'], sys.stdin.buffer, sys.stdout)
+        check(not denied)
+        return
+    cases = data['cases']
+    counts = audit(cases)
+    transcript = hashlib.sha256()
+    for case in cases:
+        if case['trace'] is None:
+            continue
+        trace = case['trace']
+        cursor = FrozenTools(trace)
+        for tool in WRITES:
+            check(cursor.step(dict(tool=tool, target='not executed'))['result'] == 'blocked')
+        check(cursor.step(dict(tool='bash', command='not executed'))['result'] == 'unmatched')
+        for tool, query, response, result, at in recordings(trace):
+            before = cursor.clock
+            miss = cursor.step(dict(tool=tool, query=query, extra=True))
+            check(miss['result'] == 'unmatched' and cursor.clock == before)
+            event = cursor.step(dict(tool=tool, query=query))
+            check(event == dict(tool=tool, query=query, response=response, result=result, elapsedMs=max(before, at)))
+            transcript.update(json.dumps(event, sort_keys=True).encode() + b'\n')
+        for tool, query, *_ in recordings(trace):
+            check(cursor.step(dict(tool=tool, query=query))['result'] == 'unmatched')
+        transcript.update(b'--\n')
+    check(not denied)
+    print(json.dumps(dict(attempts=len(denied), transcript=transcript.hexdigest(), audit=counts, blocked=counts['sessions'] * len(WRITES),
+                          unmatched=counts['sessions'] + 2 * counts['reads'], offline=True, readOnly=True, unprivileged=True), sort_keys=True))
+
+
+def container_code(source):
+    # Only trusted checkout source goes into argv. Snapshot and action bytes always travel via stdin.
+    import inspect
+    evaluator = source.split("if __name__ ==")[0]
+    return ('import hashlib,json,sys,types\nfrom pathlib import Path\n'
+            'module=types.ModuleType("oncall_frozen")\nsys.modules[module.__name__]=module\n'
+            'exec(' + repr(evaluator) + ', module.__dict__)\n' + inspect.getsource(isolated)
+            + '\ntry:\n isolated()\nexcept Exception:\n sys.exit("Invalid replay input or isolation failure")\n')
+
+
+def serve(command, payload, action_key):
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        try:
+            child.stdin.write(payload)
+            child.stdin.flush()
+            for index in range(-1, 1000):
+                line = child.stdout.readline()
+                if not line:
+                    raise ValueError()
+                event = json.loads(line)
+                if index == -1:
+                    if event.get('ready') is not True:
+                        raise ValueError()
+                    limit = event['actions']
+                print(json.dumps(event, sort_keys=True), flush=True)
+                if index + 1 >= limit or event.get('result') == 'timeout':
+                    break
+                action = sys.stdin.buffer.readline(4097)
+                if not action:
+                    break
+                if not action.endswith(b'\n') or len(action) > 4096:
+                    raise ValueError()
+                clean = action_key(json.loads(action))
+                child.stdin.write(json.dumps(clean).encode() + b'\n')
+                child.stdin.flush()
+        finally:
+            child.stdin.close()
+        return child.wait(timeout=15)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('snapshot', type=Path)
+    parser.add_argument('--context', required=True, help='local Docker context with a cached python:3.14-slim image')
+    parser.add_argument('--ticket', type=int, help='interactive mode, zero-based ticket ordinal')
+    parser.add_argument('--actions', type=int, default=32)
+    parser.add_argument('--deadline-ms', type=int, default=300000)
+    args = parser.parse_args()
+    endpoint = subprocess.check_output(['docker', 'context', 'inspect', args.context, '--format', '{{.Endpoints.docker.Host}}'], timeout=10)
+    if not endpoint.startswith(b'unix:///') or endpoint.count(b'\n') != 1:
+        raise ValueError()
+    path = Path(__file__).resolve().with_name('oncall-evaluate')
+    evaluator = runpy.run_path(str(path))
+    raw = args.snapshot.read_bytes()
+    cases = json.loads(raw)['cases']
+    command = ['docker', '--context', args.context, 'run', '--rm', '--pull=never', '--log-driver=none', '--network=none',
+               '--read-only', '--user=65534:65534', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=16',
+               '--memory=256m', '-i', 'python:3.14-slim', 'python3', '-I', '-B', '-c', container_code(path.read_text())]
+    if args.ticket is not None:
+        if not 0 <= args.ticket < len(cases) or not 1 <= args.actions <= 1000 or not 0 < args.deadline_ms < 2**53:
+            raise ValueError()
+        trace = project(cases[args.ticket]['trace'], evaluator['recordings'])
+        if trace is None:
+            raise ValueError()
+        data = dict(trace=trace, actions=args.actions, deadlineMs=args.deadline_ms)
+        return serve(command, json.dumps(data).encode() + b'\n', evaluator['action_key'])
+    traces = [dict(trace=project(c['trace'], evaluator['recordings'])) for c in cases]
+    encoded = json.dumps(dict(cases=traces)).encode() + b'\n'
+    first = subprocess.check_output(command, input=encoded, timeout=90)
+    second = subprocess.check_output(command, input=encoded, timeout=90)
+    report = json.loads(first)
+    if first != second or report['audit'] != evaluator['audit'](cases):
+        raise ValueError()
+    print(json.dumps(dict(snapshot=hashlib.sha256(raw).hexdigest(), identicalRuns=2, **report), sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
+        sys.exit('oncall-replay-lab: invalid input, unavailable local Docker or isolation check failed')

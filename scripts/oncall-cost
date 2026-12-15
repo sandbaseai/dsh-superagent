@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Offline worker usage, settlement and tool-error triage. Read only the minimized cost projection and optional review."""
+import argparse
+from datetime import datetime, timedelta
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import sys
+
+
+TOOLS = ('cls', 'check', 'prom', 'monitor', 'db', 'kube', 'grafana', 'cdb')
+USAGE = ('inputTokens', 'outputTokens', 'messages', 'calls')
+FIELDS = ('reads', 'errors', 'uncertain', 'processErrors')
+
+
+def require(valid):
+    if not valid:
+        raise ValueError()
+
+
+def number(n):
+    return type(n) is int and 0 <= n < 2**53
+
+
+def validate(data):
+    require(data['scope'] == 'worker-before-first-report')
+    start, end = (datetime.strptime(data[k], '%Y-%m-%dT%H:%M:%S.%fZ') for k in ('start', 'end'))
+    require(end - start == timedelta(days=14))
+    require(data['currency'] is None or re.fullmatch('[A-Z]{3}', data['currency']))
+    require(number(data['messages']) and number(data['pricedMessages']) and data['pricedMessages'] <= data['messages'])
+    require(isinstance(data['rows'], list))
+    require(sum(row['usage']['messages'] for row in data['rows'] if row['usage'] is not None) <= data['messages'])
+    for row in data['rows']:
+        require(number(row['day']) and row['day'] < 14)
+        require(row['costMicros'] is None or (data['currency'] and number(row['costMicros'])))
+        usage, tools = row['usage'], row['tools']
+        if usage is not None:
+            require(usage.keys() == set(USAGE) and all(number(v) for v in usage.values()) and usage['messages'])
+        if tools is not None:
+            for name, count in tools.items():
+                require(name in TOOLS and count.keys() == set(FIELDS) and all(number(v) for v in count.values()))
+                require(0 <= count['processErrors'] <= count['errors'] <= count['reads'] - count['uncertain'] and count['reads'])
+            require(not usage or sum(t['reads'] for t in tools.values()) <= usage['calls'])
+
+
+def spread(values):
+    ordered = sorted(values)
+    return dict(samples=len(ordered), total=sum(ordered) if ordered else None,
+                median=ordered[(len(ordered)-1)//2] if ordered else None,
+                p95=ordered[math.ceil(len(ordered)*.95)-1] if ordered else None)
+
+
+def summarize(rows):
+    usage = [row['usage'] for _, row in rows if row['usage'] is not None]
+    costs = [row['costMicros'] for _, row in rows if row['costMicros'] is not None]
+    tools = [row['tools'] for _, row in rows if row['tools'] is not None]
+    by_tool = {}
+    for name in TOOLS:
+        samples = [r[name] for r in tools if name in r]
+        if not samples:
+            continue
+        counts = {key: sum(s[key] for s in samples) for key in FIELDS}
+        reads, errors = counts['reads'], counts['errors']
+        by_tool[name] = dict(**counts, tickets=len(samples), affected=sum(bool(s['errors']) for s in samples),
+                             repeated=sum(s['errors'] >= 2 for s in samples),
+                             minErrorPct=round(100 * errors / reads, 2), maxErrorPct=round(100 * (errors + counts['uncertain']) / reads, 2))
+    return dict(tickets=len(rows), toolCoverage=len(tools), tools=by_tool,
+                costMicros=spread(costs), **{k: spread([u[k] for u in usage]) for k in USAGE})
+
+
+def analyze(data):
+    validate(data)
+    groups = [[(i, r) for i, r in enumerate(data['rows']) if r['day']//7 == week] for week in range(2)]
+    base, current = map(summarize, groups)
+    thresholds, alerts = {}, []
+    for metric in ('inputTokens', 'outputTokens', 'costMicros'):
+        prev = base[metric]
+        if any(s[metric]['samples'] < max(20, .9*s['tickets']) for s in (base, current)):
+            thresholds[metric] = None
+            continue
+        threshold = max(prev['p95'], 2 * prev['median'])
+        thresholds[metric] = threshold
+        for i, row in groups[1]:
+            value = row[metric] if metric == 'costMicros' else (row['usage'] or {}).get(metric)
+            if value is not None and value > threshold:
+                alerts.append(dict(ticket=i, metric=metric, value=value, minimumExclusive=threshold,
+                                   calls=(row['usage'] or {}).get('calls'),
+                                   action='check_settlement_and_rate' if metric == 'costMicros' else 'inspect_context_and_retries'))
+    checks = []
+    for tool, item in current['tools'].items():
+        prior = base['tools'].get(tool)
+        if not prior or min(prior['reads'], item['reads']) < 30 or item['errors'] < 5:
+            continue
+        # Compare observed error counts per recorded read. Unclassified reads could reverse the trend.
+        previous = prior['errors'] / prior['reads']
+        floor = item['errors'] / item['reads']
+        if floor >= max(previous + .03, 1.5 * previous):
+            separated = floor > (prior['errors'] + prior['uncertain']) / prior['reads']
+            checks.append(dict(tool=tool, boundsSeparated=separated,
+                               action='check_query_syntax_and_indexed_fields' if tool == 'cls' else 'inspect_tool_responses',
+                               tickets=[i for i, r in groups[1] if (r['tools'] or {}).get(tool, {}).get('errors', 0) >= 2]))
+    return dict(start=data['start'], end=data['end'], currency=data['currency'], messages=data['messages'],
+                pricedMessages=data['pricedMessages'], baseline=base, current=current, thresholds=thresholds,
+                candidates=alerts, toolChanges=checks)
+
+
+def evaluate(report, rows, review):
+    require(review['snapshot'] == report['snapshot'] and review['domain'] == 'cost' and isinstance(review['rows'], list))
+    results = {}
+    for metric in ('inputTokens', 'outputTokens', 'costMicros'):
+        if report['thresholds'][metric] is None:
+            continue
+        marked = {c['ticket'] for c in report['candidates'] if c['metric'] == metric}
+        results[metric] = dict(truePositive=0, falsePositive=0, falseNegative=0, trueNegative=0, unreviewedCandidates=len(marked))
+    seen, evidence = set(), set()
+    for item in review['rows']:
+        i, metric, anomaly = item['ticket'], item['metric'], item['anomaly']
+        require(number(i) and i < len(rows) and metric in results and type(anomaly) is bool)
+        row = rows[i]
+        require(row['day'] >= 7 and (row['costMicros'] is not None if metric == 'costMicros' else row['usage'] is not None))
+        require((metric, i) not in seen and item['source'] in ('human', 'settlement') and re.fullmatch('[a-f0-9]{64}', item['evidence']))
+        require(item['evidence'] not in evidence)
+        evidence.add(item['evidence'])
+        seen.add((metric, i))
+        observed = row[metric] if metric == 'costMicros' else row['usage'][metric]
+        positive = observed > report['thresholds'][metric]
+        results[metric][('true' if positive == anomaly else 'false') + ('Positive' if positive else 'Negative')] += 1
+        results[metric]['unreviewedCandidates'] -= int(positive)
+    return results
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('projection', type=Path)
+    parser.add_argument('--review', type=Path)
+    args = parser.parse_args()
+    try:
+        raw = args.projection.read_bytes()
+        data = json.loads(raw)
+        report = analyze(data)
+        report['snapshot'] = hashlib.sha256(raw).hexdigest()
+        if args.review:
+            report['evaluation'] = evaluate(report, data['rows'], json.loads(args.review.read_bytes()))
+        print(json.dumps(report, sort_keys=True))
+    except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError, RecursionError, OverflowError):
+        sys.exit('oncall-cost: invalid projection or review')

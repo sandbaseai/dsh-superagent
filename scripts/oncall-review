@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Build a private offline reviewer worksheet from a joined snapshot."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+
+
+def build(raw, limit):
+    lib = runpy.run_path(str(Path(__file__).with_name('oncall-evaluate')))
+    cases = json.loads(raw)['cases']
+    batch = lib['prepare'](cases, limit)
+    if batch['selected'] != limit:
+        raise ValueError()
+    rows = []
+    for row in batch['rows']:
+        trace = cases[row['ticket']]['trace']
+        rows.append(dict(ticket=row['ticket'], split=row['split'], events=list(lib['recordings'](trace))))
+    safe = json.dumps(dict(snapshot=hashlib.sha256(raw).hexdigest(), rows=rows)).replace('<', r'\u003c')
+    return Path(__file__).with_suffix('.html').read_text().replace('/*REVIEW_DATA*/', safe)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('snapshot', type=Path)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--batch', type=int, choices=(20, 100), default=20)
+    args = parser.parse_args()
+    try:
+        page = build(args.snapshot.read_bytes(), args.batch)
+        with os.fdopen(os.open(args.output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w', encoding='utf8') as out:
+            out.write(page)
+    except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError):
+        sys.exit('Check the joined snapshot, batch size and unused private output path.')

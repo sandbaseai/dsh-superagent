@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SuperAgent · 工单复核</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:4vw;max-width:1060px;background:#f5f6f3;color:#173338;font:16px/1.65 system-ui,sans-serif}
+h1{margin:0;font-size:30px}small,summary{color:#496264}code{overflow-wrap:anywhere}
+article{background:white;padding:22px;margin:16px 0;border:1px solid #d8e1dc;border-radius:14px}
+nav,.fields{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+nav{position:sticky;top:0;background:#f5f6f3;padding:12px 0;border-bottom:1px solid #cadad5}
+b{margin-right:auto}button,input,select{font:inherit;border:1px solid #9eb6ac;padding:6px;border-radius:6px;background:white;color:inherit}
+button{cursor:pointer;padding:7px 14px}button:last-child{background:#095a51;color:white}
+input{width:110px}input[type=checkbox]{width:auto;accent-color:#095a51}h2{margin:0 0 12px;font-size:20px}
+details{margin-top:12px}summary{cursor:pointer}table{width:100%;text-align:left;font-variant-numeric:tabular-nums}
+th,td{border-bottom:1px solid #e4ebe7;padding:5px}p{margin:8px 0}.warn{color:#954312}
+</style>
+<header><small>SANDBASE　/　SUPERAGENT　·　仅供授权复核人离线使用</small>
+<h1>首份报告前的工具记录</h1>
+<p id="coverage"></p>
+<p>先在源机器核对工单索引与下方快照摘要，再查阅原始记录或独立复盘。结果分类只表示返回形式，聚合值可能为零。缺少原始依据时保留草稿。</p>
+<details><summary>快照 SHA-256 与填写规则</summary><code></code>
+<p>同一事故使用同一个编号，不能跨开发集和保留集。根因使用双方约定的编号，未知留空，确认根因必须勾选已核实的依据。编号均为非负整数。仅在独立复核完成后选择来源。</p></details></header>
+<nav><b></b><button id="draft">保存草稿</button><label>导入草稿或首批标签 <input type="file" accept=".json"></label><button id="finish">导出评分标签</button></nav>
+<p id="carry" hidden>在空白页导入同一快照的首批 20 例评分标签，可接着复核其余 80 例。请保留首批原件。</p>
+<small>关闭页面后填写内容会丢失。请将草稿和标签保存在私有目录，勿放入模型输入。</small>
+<main></main>
+<script>
+const data=/*REVIEW_DATA*/
+const $=s=>document.querySelector(s)
+const names={aggregate:'聚合',nonempty:'非空',error:'失败',unknown:'未知',empty:'空结果',partial:'不完整'}
+const usable=x=>['nonempty','aggregate'].includes(x[3])
+const cards=data.rows.map(({ticket,split,events})=>{
+ const refs=[...new Set(events.filter(usable).map(e=>JSON.stringify(e.slice(0,3))))]
+ const box=document.createElement('article')
+ box.innerHTML=`<h2>工单 #${ticket}　<small>${split==='dev'?'开发集':'保留集'} · ${events.length} 次读取</small></h2>
+ <div class="fields"><select aria-label="分派"><option value="">选择分派</option><option value="investigate">调查</option><option value="ignore">忽略</option><option value="escalate">升级处理</option></select>
+ <label>事故 <input inputmode="numeric"></label><label>根因 <input inputmode="numeric" placeholder="未知"></label>
+ <select aria-label="来源"><option value="">待复核</option><option value="human">人工复核</option><option value="postmortem">独立复盘</option></select></div>
+ <p>${refs.length?'核实后引用　'+refs.map(r=>`<label><input type="checkbox"> ${JSON.parse(r).join(' / ')}</label>`).join('　'):'<span class="warn">无可引用的结果，根因须留空</span>'}</p>
+ <details><summary>展开逐次记录</summary><table><tr><th>相对秒</th><th>工具</th><th>查询</th><th>返回</th><th>分类</th></tr>
+ ${events.map(([t,q,r,s,ms])=>`<tr><td>${ms/1000}</td><td>${t}</td><td>${q}</td><td>${r}</td><td>${names[s]}</td></tr>`).join('')}</table></details>`
+ $('main').append(box)
+ const [decision,incident,cause,source]=box.querySelectorAll('select,input:not([type])')
+ const checks=[...box.querySelectorAll('[type=checkbox]')]
+ cause.disabled=!refs.length
+ return {ticket,split,refs,checks,decision,incident,cause,source}
+})
+$('code').textContent=data.snapshot
+$('#carry').hidden=cards.length!==100
+$('#coverage').textContent=`${cards.length} 例中，${cards.filter(c=>c.refs.length).length} 例有非空或聚合结果。工具、查询编号和返回编号共同定位一条记录。`
+const valid=s=>/^(0|[1-9][0-9]*)$/.test(s)&&Number.isSafeInteger(Number(s))
+function collect(){
+ const seen=new Map()
+ let done=0,conflict=false
+ const rows=cards.map(c=>{
+  const {ticket,split}=c
+  const [decision,incident,cause,source]=['decision','incident','cause','source'].map(k=>c[k].value)
+  const evidence=c.refs.filter((_,i)=>c.checks[i].checked).map(r=>JSON.parse(r))
+  if(valid(incident)){
+   if(seen.has(incident)&&seen.get(incident)!==split)conflict=true
+   seen.set(incident,split)
+  }
+  if(decision&&source&&valid(incident)&&(!cause||(valid(cause)&&evidence.length)))done++
+  return {ticket,split,decision,incident,cause,source,evidence}
+ })
+ $('b').textContent=conflict?'同一事故跨集，请复查分组':`填写完整　${done} / ${cards.length}`
+ $('#finish').disabled=conflict||done!==cards.length
+ return {snapshot:data.snapshot,rows}
+}
+function save(final){
+ const doc=collect()
+ if(final){
+  if($('#finish').disabled)return
+  for(const r of doc.rows){r.incident=Number(r.incident);r.cause=r.cause===''?null:Number(r.cause)}
+ }else doc.draft=true
+ const a=document.createElement('a')
+ a.href=URL.createObjectURL(new Blob([JSON.stringify(doc)],{type:'application/json'}))
+ a.download=final?'labels.json':'review-draft.json'
+ a.click()
+ setTimeout(()=>URL.revokeObjectURL(a.href),10000)
+}
+function restore(doc){
+ if(doc.snapshot!==data.snapshot||!Array.isArray(doc.rows))throw Error()
+ const expand=cards.length===100&&doc.rows.length===20&&!('draft' in doc)
+ if(expand){
+  if(collect().rows.some(r=>r.decision||r.incident||r.cause||r.source||r.evidence.length))throw Error()
+ }else if(doc.draft!==true||doc.rows.length!==cards.length)throw Error()
+ const splits=new Map()
+ const updates=doc.rows.map((row,i)=>{
+  const c=cards[i],r={...row}
+  if(c.ticket!==r.ticket||c.split!==r.split||!Array.isArray(r.evidence)||r.evidence.some(e=>!c.refs.includes(JSON.stringify(e))))throw Error()
+  if(expand){
+   const id=n=>Number.isSafeInteger(n)&&n>=0
+   if(!r.decision||!r.source||!id(r.incident)||(r.cause!==null&&(!id(r.cause)||!r.evidence.length)))throw Error()
+   if(splits.has(r.incident)&&splits.get(r.incident)!==c.split)throw Error()
+   splits.set(r.incident,c.split)
+   r.incident=String(r.incident)
+   r.cause=r.cause===null?'':String(r.cause)
+  }
+  for(const k of ['decision','incident','cause','source'])if(typeof r[k]!=='string'||/[\r\n]/.test(r[k]))throw Error()
+  for(const k of ['decision','source'])if(![...c[k].options].some(o=>o.value===r[k]))throw Error()
+  return ()=>{
+   for(const k of ['decision','incident','cause','source'])c[k].value=r[k]
+   c.checks.forEach((el,j)=>el.checked=r.evidence.some(e=>JSON.stringify(e)===c.refs[j]))
+  }
+ })
+ updates.forEach(fn=>fn())
+ collect()
+}
+$('input[type=file]').onchange=async e=>{
+ try{restore(JSON.parse(await e.target.files[0].text()))}catch{alert('导入失败。请核对批次、快照和标签内容。导入首批标签需要空白的 100 例页面。')}
+ e.target.value=''
+}
+$('main').oninput=collect
+$('#draft').onclick=()=>save(false)
+$('#finish').onclick=()=>save(true)
+collect()
+</script></html>

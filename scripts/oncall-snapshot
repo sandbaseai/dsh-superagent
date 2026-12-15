@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Read an orchestrator SQLite snapshot in place. Emit counts and optional pseudonymous alert histories, never message bodies."""
+import argparse
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+import math
+from pathlib import Path
+import runpy
+import sqlite3
+
+
+def instant(value):
+    return datetime.fromisoformat(value.replace('Z', '+00:00'))
+
+
+def bucket(item, allowed):
+    return item if item in allowed else 'other'
+
+
+def pilot_target(trigger, alert):
+    actor = trigger.get('actor') or {}
+    fields = [trigger['meta'].get('chatId'), actor.get('id'), alert.get('policy')]
+    if (trigger.get('source') == actor.get('source') == 'feishu' and trigger.get('human') is False
+            and alert.get('status') == 'firing' and all(isinstance(x, str) and x for x in fields)):
+        return hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+    return None
+
+
+def link_history(db, cases, since, end):
+    """Use historical tickets only as edges. Never export their identifiers, contents or outcomes."""
+    threads = {}
+    for raw, in db.execute('select value from trigger where at >= ? and at < ?', (since, end)):
+        item = json.loads(raw)
+        if item['meta'].get('alert'):
+            threads[item['id']] = (item['source'], item['threads'][0]['id'])
+    parent, seen = {}, {}
+
+    def root(key):
+        while parent[key] != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
+    query = """select value from ticket where json_extract(value,'$.createdAt') >= ? and json_extract(value,'$.createdAt') < ?"""
+    for raw, in db.execute(query, (since, end)):
+        ticket = json.loads(raw)
+        key, origin = ticket['id'], ticket['origin']
+        parent[key] = key
+        attached = [i['triggerId'] for i in ticket.get('inputs', []) if i.get('kind') == 'trigger' and not i.get('context') and i['at'] < end]
+        for trigger in [origin['triggerId'], *origin.get('triggerIds', []), *attached]:
+            if trigger in threads:
+                a, b = root(key), root(seen.setdefault(threads[trigger], key))
+                parent[a] = b
+    groups = {}
+    for i, key in enumerate(sorted(cases)):
+        cases[key]['linkedComponent'] = groups.setdefault(root(key), i)
+
+
+def summary(db, start, end, export, workers=None, fixes=None, index=None, pilot_targets=False, link_days=0):
+    targets = {}
+    cases, event_index, group_index, windows = {}, {}, {}, {}
+    stats = defaultdict(Counter)
+    histories = defaultdict(list)
+    links = {}
+    minutes, first_reports = [], []
+    query = """
+        select t.value, d.value from trigger t
+        left join disposition p on p.id=t.id
+        left join decision d on d.id=json_extract(p.value,'$.decisionId')
+        where t.at >= ? and t.at < ? order by t.at, t.id
+    """
+    for raw, choice in db.execute(query, (start, end)):
+        trigger, decision = json.loads(raw), json.loads(choice or '{}')
+        kind = bucket(decision.get('kind', 'pending_or_context'), ('accept', 'reopen', 'ignore', 'unavailable', 'stop', 'pending_or_context'))
+        stats['triggers'][kind] += 1
+        alert = trigger['meta'].get('alert')
+        if not alert:
+            continue
+        reasons = [r['code'] for r in decision.get('reason', []) if r.get('triggerId', trigger['id']) == trigger['id']]
+        gate = next((r for r in reasons if r in ('alert_repeat', 'alert_analysed', 'alert_recovered')), None)
+        stats['alerts'][gate or kind] += 1
+        if kind == 'unavailable':
+            stats['unavailable_day_utc'][instant(trigger['at']).date().isoformat()] += 1
+            state = 'recovered' if alert.get('status') == 'recovered' else 'ongoing' if alert.get('ongoing') else 'firing'
+            stats['unavailable_status'][state] += 1
+            stats['unavailable'][next((r for r in reasons if r in ('timeout', 'modelUnavailable', 'policyChanged')), 'other')] += 1
+        if export:
+            key = (trigger['source'], trigger['threads'][0]['id'])
+            links[trigger['id']] = key
+            if pilot_targets:
+                targets[trigger['id']] = pilot_target(trigger, alert)
+            if workers:
+                event_index[trigger['id']] = (group_index.setdefault(key, len(group_index)), len(histories[key]))
+            histories[key].append((trigger['at'], gate or kind, alert.get('status') == 'recovered'))
+    groups = defaultdict(list)
+    query = "select value from ticket where json_extract(value,'$.createdAt') < ?"
+    for (raw,) in db.execute(query, (end,)):
+        ticket = json.loads(raw)
+        created, ended = ticket['createdAt'], ticket.get('ended') or {}
+        if created >= start:
+            stats['tickets'][bucket(ended.get('outcome', 'open'), ('completed', 'merged', 'closed', 'dropped', 'stopped', 'open'))] += 1
+            if ended:
+                minutes.append((instant(ended['at']) - instant(created)).total_seconds() / 60)
+            reports = [instant(a['report']['at']) for a in ticket['assignments'] if a.get('report')]
+            if reports:
+                first_reports.append((min(reports) - instant(created)).total_seconds() / 60)
+            if ticket.get('attention'):
+                stats['attention']['open_questions'] += 1
+            stats['assignments']['total'] += len(ticket['assignments'])
+            if workers:
+                cutoff = min([instant(end), *reports])
+                windows[ticket['id']] = (round(instant(created).timestamp()*1000), round(cutoff.timestamp()*1000))
+                origin = ticket['origin']
+                born = {origin['triggerId'], *origin.get('triggerIds', [])}
+                inputs = [i for i in ticket.get('inputs', []) if i.get('kind') == 'trigger' and not i.get('context')]
+                attached = {i['triggerId'] for i in inputs} - born
+                cases[ticket['id']] = {
+                    **({'target': targets.get(origin['triggerId'])} if pilot_targets else {}),
+                    'origin': sorted(event_index[t] for t in born if t in event_index),
+                    'attached': sorted(event_index[t] for t in attached if t in event_index),
+                    'humanFollowups': sum(i.get('human') is True and i['triggerId'] in attached and i['at'] < end for i in inputs),
+                    'reports': sum(at < instant(end) for at in reports), 'trace': None,
+                    'fixes': None if fixes is None else [
+                        bucket((fix.get('verification') or {}).get('result', 'unverified'), ('passed', 'failed', 'unverified'))
+                        for fix in fixes.values() if ticket['id'] == fix.get('ticket') or ticket['id'] in fix.get('tickets', [])],
+                }
+        if export and (not ended or instant(ended['at']) >= instant(start)-timedelta(hours=720)):
+            # Reopening replaces ticket.ended. Approximate earlier lifetimes using the persisted worker assignments.
+            origins = {ticket['origin']['triggerId']: created}
+            for item in ticket.get('inputs', []):
+                if item.get('kind') == 'trigger':
+                    origins.setdefault(item['triggerId'], item['at'])
+            subscriptions = {}
+            for trigger_id, joined in origins.items():
+                key = links.get(trigger_id)
+                if not key and trigger_id == ticket['origin']['triggerId']:
+                    key = db.execute("select json_extract(value,'$.source'),json_extract(value,'$.threads[0].id') from trigger where id=?",
+                                     (trigger_id,)).fetchone()
+                if key in histories:
+                    subscriptions[key] = min(joined, subscriptions.get(key, joined))
+            for key, joined in subscriptions.items():
+                for i, assignment in enumerate(ticket['assignments']):
+                    last = i == len(ticket['assignments'])-1
+                    done = ended.get('at') if last else assignment.get('endedAt')
+                    if not done or done >= joined:
+                        groups[key].append((max(joined, assignment['createdAt']), done, last and ended.get('by') == 'human'))
+    report = dict(start=start, end=end, counts=stats, closed_sample=len(minutes))
+    report['first_report_sample'] = len(first_reports)
+    for label, values in [('closed_minutes', minutes), ('first_stored_report_minutes', first_reports)]:
+        if values:
+            ordered = sorted(values)
+            report[label] = {str(q): round(ordered[math.ceil(len(values)*q/100)-1], 2) for q in (50, 90, 99)}
+    if export:
+        report['histories'] = []
+        for key, events in histories.items():
+            base = instant(events[0][0])
+
+            def offset(at, base=base):
+                return round((instant(at) - base).total_seconds()*1000) if at else None
+
+            report['histories'].append({'events': [[offset(at), action, recovered] for at, action, recovered in events],
+                                        'tickets': [[offset(at), offset(done), human] for at, done, human in groups[key]]})
+    if workers:
+        if link_days:
+            since = (instant(start) - timedelta(days=link_days)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+            link_history(db, cases, since, end)
+            report['linkedSince'] = since
+        # All database data is materialized. Release the SQLite read transaction before decompressing session files.
+        db.rollback()
+        counts = Counter()
+        for key, trace in workers(windows, counts):
+            cases[key]['trace'] = trace
+        if index is not None:
+            index.extend(sorted(cases))
+        report['cases'] = [cases[key] for key in sorted(cases)]
+        report['traceCounts'] = counts
+    return report
+
+
+def review_snapshot(result, ids):
+    """Bind the ordered ticket set and every case, excluding mutable operational rollups."""
+    if len(ids) != len(result['cases']) or len(set(ids)) != len(ids) or not ids:
+        raise ValueError('invalid review index')
+    order = hashlib.sha256(json.dumps(ids, separators=(',', ':')).encode()).hexdigest()
+    review = dict(start=result['start'], end=result['end'], ticketOrder=order, cases=result['cases'])
+    if 'linkedSince' in result:
+        review['linkedSince'] = result['linkedSince']
+    return json.dumps(review, sort_keys=True, separators=(',', ':')) + '\n'
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('database', type=Path)
+    parser.add_argument('--days', type=int, default=14)
+    parser.add_argument('--link-days', type=int, default=0, help='look back this many additional days for shared alert threads only')
+    parser.add_argument('--histories', action='store_true')
+    parser.add_argument('--end', help='fixed UTC endpoint in ISO format with milliseconds and Z')
+    parser.add_argument('--sessions', type=Path, help='join worker observations to histories in this export')
+    parser.add_argument('--fixes', type=Path, help='optional oncall-fix state for verification categories')
+    parser.add_argument('--review-index', type=Path, help='create a new private file of ticket IDs on this host only; never share it')
+    parser.add_argument('--review-only', action='store_true', help='freeze ordered cases without mutable operational statistics')
+    parser.add_argument('--expect-review', help='require the exact review-only SHA-256 before creating any index')
+    parser.add_argument('--pilot-targets', action='store_true', help='include private chat/bot/policy fingerprints for scoped pilot reviews')
+    args = parser.parse_args()
+    if not 0 <= args.link_days <= 90 or (args.link_days and not args.sessions):
+        parser.error('--link-days requires --sessions and must be 0..90')
+    if args.review_only and (not args.sessions or not args.end or args.pilot_targets):
+        parser.error('--review-only requires --sessions and --end and excludes --pilot-targets')
+    if args.expect_review is not None and not args.review_only:
+        parser.error('--expect-review requires --review-only')
+    if args.pilot_targets and not args.sessions:
+        parser.error('--pilot-targets requires --sessions')
+    if args.review_index and not args.sessions:
+        parser.error('--review-index requires --sessions')
+    if (args.sessions and not args.histories) or (args.fixes and not args.sessions):
+        parser.error('--sessions requires --histories and --fixes requires --sessions')
+    workers = None
+    if args.sessions:
+        reader = runpy.run_path(str(Path(__file__).with_name('oncall-traces')))['read_workers']
+
+        def workers(windows, counts):
+            return reader(args.sessions, windows, counts, classify=True, windows=windows)
+
+    fixes = json.loads(args.fixes.read_text()) if args.fixes else None
+    if not 1 <= args.days <= 90:
+        parser.error('days must be 1..90')
+    now = datetime.strptime(args.end, '%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=timezone.utc) if args.end else datetime.now(timezone.utc)
+    bounds = [t.isoformat(timespec='milliseconds').replace('+00:00', 'Z') for t in (now-timedelta(days=args.days), now)]
+    with sqlite3.connect(args.database.resolve().as_uri()+'?mode=ro', uri=True) as connection:
+        connection.execute('pragma query_only=on')
+        connection.execute('begin')
+        ids = [] if args.review_index or args.review_only else None
+        result = summary(connection, *bounds, args.histories, workers, fixes, ids, args.pilot_targets, args.link_days)
+    output = review_snapshot(result, ids) if args.review_only else json.dumps(result, separators=(',', ':')) + '\n'
+    if args.expect_review is not None and hashlib.sha256(output.encode()).hexdigest() != args.expect_review:
+        parser.error('review snapshot changed; do not reuse prior labels or map by position')
+    if args.review_index:
+        try:
+            fd = os.open(args.review_index, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                json.dump(dict(snapshot=hashlib.sha256(output.encode()).hexdigest(), tickets=ids), handle)
+        except OSError:
+            parser.error('cannot create private review index; use a new file in a private directory')
+    print(output, end='')
