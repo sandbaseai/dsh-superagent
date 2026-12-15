@@ -131,6 +131,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
         summary: z.string().min(1),
         ...ticket.mandate.basis.scope?.alert ? {
+          evidence_appendix: z.string().trim().min(1).optional().describe('For ready alerts, put the full query log here. Keep the complete handoff in summary (aim for 1600 characters): conclusion, key evidence, impact, action and uncertainties. Both form the stored report.'),
           assessment: assessmentSchema.describe('Fact IDs must cite complete evidence.'),
         } : {},
         evidence: z.array(citation).max(12).optional().describe('Ticket dsh-oncall evidenceIds and --env for high-confidence alerts.'),
@@ -143,12 +144,15 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
         const assessment = assessmentSchema.parse(args.assessment)
-        const fields = [args.summary, args.human_action, ...assessment?.inferences ?? [], ...assessment?.unknown ?? [],
+        const appendix = args.evidence_appendix
+        if (appendix && (args.state !== 'ready' || !args.summary.trim())) throw new Error('An evidence appendix needs a ready alert with a handoff summary.')
+        const summary = appendix ? `${args.summary}\n\n${appendix}` : args.summary
+        const fields = [summary, args.human_action, ...assessment?.inferences ?? [], ...assessment?.unknown ?? [],
           ...assessment?.unchecked ?? [], ...assessment?.facts.map(item => item.claim) ?? []]
         if (fields.some(text => text && credentialText(text))) throw new Error('Remove credentials before reporting')
         const evidence = observations(current, args.evidence ?? [])
         if (current.mandate.basis.scope?.alert || assessment || evidence.length) {
-          if (/ev-[a-f0-9]{24}/i.test(args.summary)) throw new Error('Keep receipt IDs in evidence and facts, out of the summary.')
+          if (/ev-[a-f0-9]{24}/i.test(summary)) throw new Error('Keep receipt IDs in evidence and facts, out of the summary.')
           if (evidence.length) {
             const trigger = host.resources.store.triggers.get(current.origin.triggerId)
             const config = feishuKind.schema.safeParse(host.store.settings().sources.feishu?.config)
@@ -159,7 +163,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           const complete = new Set(evidence.filter(item => !item.partial).map(item => item.id))
           if (assessment?.facts.some(fact => !complete.has(fact.id)))
             throw new Error('Each fact needs a complete receipt in evidence. Move unsupported claims to unknown.')
-          const high = /置信度[：:=\s*]*高|高置信度|confidence[：:=\s*]*high\b|\bhigh[- ]confidence\b/i.test(args.summary)
+          const high = /置信度[：:=\s*]*高|高置信度|confidence[：:=\s*]*high\b|\bhigh[- ]confidence\b/i.test(summary)
           if ((args.state === 'ready' && high || assessment?.confidence === 'high')
             && (!complete.size || assessment && (assessment.confidence !== 'high' || !assessment.facts.length)))
             throw new Error('A high-confidence alert conclusion needs a complete query receipt. Check the evidence or report the uncertainty.')
@@ -169,12 +173,12 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         return host.store.atomic(() => {
           const refused = pull && claimPull(host.github, ticketId, pull)
           if (refused) throw new Error(refused)
-          const report = { state: args.state, summary: args.summary, ...assessment ? { assessment } : {}, ...evidence.length ? { evidence } : {},
+          const report = { state: args.state, summary, ...assessment ? { assessment } : {}, ...evidence.length ? { evidence } : {},
             ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report)
-          const relay = reportRelay(updated, report)
+          const relay = reportRelay(updated, report, appendix ? args.summary : undefined)
           if (relay) host.sessions.relay(relay.id, relay.text)
           const notification = relay ? 'orchestrator' : 'internal_only'
           return { reported: true, notification, ...(updated.attention ? { attention: updated.attention } : {}) }

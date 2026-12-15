@@ -234,14 +234,13 @@
               compaction: true
               toolResultPruner: true
             config:
-              # The main Session's state is in the store, so it needs little history verbatim. With the default trigger (197k
-              # tokens on a 262k window) and a 16 % tail it ran at a median of 173k tokens a step. Its system prompt, tools
-              # and summary hold about 44k, so a 118k trigger with a 20k tail leaves room for about 20 steps between them.
+              # Router only. On a 262144-token window, compact near 90k and keep 16k of recent history.
+              # Durable ticket state remains available through orchestrator_read.
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
                 config:
-                  thresholdRatio: 0.45
-                  retainTokens: 20000
+                  thresholdRatio: 0.34375
+                  retainTokens: 16000
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
