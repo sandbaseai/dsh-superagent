@@ -256,7 +256,8 @@ export class Settings {
       this.retrySync(id, false)
       return part
     } catch (error) {
-      health.set({ state: 'error', detail: String(error), at: now() })
+      const quota = id === 'feishu' && /\b99991403\b/.test(String(error))
+      health.set({ state: quota ? 'paused' : 'error', detail: String(error), at: now() })
       this.retrySync(id, true)
       throw error
     }

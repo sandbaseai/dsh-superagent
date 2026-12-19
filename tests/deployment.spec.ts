@@ -108,6 +108,8 @@ describe('setup', () => {
     await refuses('feishuUserIdentity', { mode: 'off' })
     program(join(dir, 'bin', 'lark-cli'), lark({ appId: 'cli_bot', identities: { bot: { status: 'ready' } } }, 'bot', { code: 0, data: {} }))
     await refuses('feishuNoBot')
+    const limited: Probe = argv => argv.includes('/open-apis/bot/v3/info') ? Promise.reject(new Error('quota 99991403')) : probe(argv)
+    await expect(resolveFeishuBot(machine(), { cli: 'lark-cli' }, limited, path)).resolves.toMatchObject({ botId: 'cli_bot', quotaUntil: expect.any(Number) })
     program(join(dir, 'bin', 'lark-cli'), 'echo "not configured" >&2; exit 1')
     await refuses('feishuCliFailed', { output: expect.stringContaining('not configured') })
   })

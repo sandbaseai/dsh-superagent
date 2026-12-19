@@ -16,6 +16,16 @@ const deployment = testDeployment({ github: { ...testDeployment().github!, cli: 
 const REPOSITORY = deployment.repository
 const reply = { id: 'stable-operation', channel: githubChannel(8), text: 'Done', kind: 'reply' as const }
 describe('account-isolated operations', () => {
+  it('rechecks bot identity after a quota-limited startup before allowing API work', async () => {
+    const bot = { ...deployment.feishu!, botId: 'cli_bot', quotaUntil: Date.now() + 10000 }
+    const commands = new Commands(() => ({ ...deployment, feishu: bot }), {}, new AbortController().signal)
+    const run = vi.spyOn(commands, 'run').mockResolvedValueOnce('{"bot":{"open_id":"ou_restored"}}').mockResolvedValueOnce('{"ok":true,"data":1}')
+    await expect(commands.lark([])).rejects.toMatchObject({ code: 99991403 })
+    expect(run).not.toHaveBeenCalled()
+    vi.spyOn(Date, 'now').mockReturnValue(bot.quotaUntil + 1)
+    try { expect(await commands.lark([])).toBe(1); expect(bot.botId).toBe('ou_restored') }
+    finally { vi.restoreAllMocks() }
+  })
   it('uses the agent account\'s GitHub CLI and preserves literal shell metacharacters in argv', async () => {
     const commands = new Commands(() => deployment, {}, new AbortController().signal); const run = vi.spyOn(commands,'run').mockResolvedValue('{}')
     await commands.gh(['api','some-path','-f','body=`whoami` $(touch x)'])
