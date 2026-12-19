@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Post an hourly status of a SandBase Lab contest to a Feishu group as a card through a custom-bot webhook: the funnel,
+entries and Studio runs from the contest's monitor API, the change since the previous post, and a chart of claims per hour
+over the last 24 h.
+
+LAB_MONITOR_TOKEN comes from a dsh-oncall environment file and CONTEST_WEBHOOK from --webhook-file; both files are parsed,
+never sourced or printed. It calls no model, so every number is the API's.
+
+  oncall-contest-digest --contest happywan-video --env-file ~/.config/dsh-oncall/prod-sg.env \
+      --webhook-file ~/.config/dsh-oncall/contest-digest.env [--state FILE] [--dry-run]
+
+Exit 0 posted (or printed with --dry-run), 1 the API or the post failed, 2 a bad argument.
+"""
+
+import argparse
+import datetime
+import json
+from pathlib import Path
+import re
+import sys
+import urllib.request
+from zoneinfo import ZoneInfo
+
+API = 'https://www.sandbase.ai/lab/api/admin/v1/contests/{}/monitor'
+WEBHOOK = re.compile(r'https://open\.feishu\.cn/open-apis/bot/v2/hook/[A-Za-z0-9-]+')
+TZ = ZoneInfo('Asia/Shanghai')
+GREEN, ORANGE = '#3ecf8e', '#f5a623'
+
+
+class Invalid(Exception):
+    """A bad argument."""
+
+
+def setting(path, key):
+    for line in Path(path).expanduser().read_text(encoding='utf-8').splitlines():
+        name, _, value = line.strip().partition('=')
+        if name.strip() == key:
+            value = value.strip()
+            return value[1:-1] if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'' else value
+    raise Invalid(f'{path} does not set {key}')
+
+
+def fetch(api, contest, secret):
+    request = urllib.request.Request(api.format(contest), headers={'x-lab-monitor-token': secret})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        body = json.load(response)
+    if body.get('code') != 0 or 'data' not in body:
+        raise RuntimeError(f'monitor API answered code {body.get("code")}: {str(body.get("message", ""))[:200]}')
+    return body['data']
+
+
+def hours(data, now):
+    """Claims of each of the 24 hours ending with the current one, oldest first; hours the API omits had none."""
+    counts = {row['hour']: row['n'] for row in data.get('claims_by_hour', [])}
+    top = now.astimezone(datetime.timezone.utc).replace(minute=0, second=0, microsecond=0)
+    slots = [top - datetime.timedelta(hours=back) for back in range(23, -1, -1)]
+    return [(slot, counts.get(slot.strftime('%Y-%m-%dT%H'), 0)) for slot in slots]
+
+
+def pct(part, whole):
+    return f'{part / whole:.0%}' if whole else '-'
+
+
+def delta(now, before, *path):
+    if before is None:
+        return ''
+    old = before
+    for key in path:
+        old = old.get(key) if isinstance(old, dict) else None
+    new = now
+    for key in path:
+        new = new[key]
+    if not isinstance(old, (int, float)) or old == new:
+        return ''
+    return f'（{new - old:+,}）'
+
+
+def report(data, before, now, warn):
+    d, p, c, e, s = data, data['pool'], data['claimers'], data['entries'], data['studio_happywan']
+    runs = s['succeeded']['n'] + s['failed']['n']
+    since = '北京时间'
+    if before and before.get('generated_at'):
+        then = datetime.datetime.fromisoformat(before['generated_at'].replace('Z', '+00:00')).astimezone(TZ)
+        since += f'，括号内为对比 {then:%H:%M} 的变化'
+    busy = [f'{slot.astimezone(TZ):%H}点 {n}' for slot, n in hours(d, now) if n > warn]
+    lines = [
+        f'<font color="grey">{since}</font>',
+        '**漏斗**',
+        f'- @SandbaseAI 粉丝 **{d["followers"]:,}**{delta(d, before, "followers")} · 完成 X 核验 **{d["x_bound"]:,}**{delta(d, before, "x_bound")}',
+        f'- 领到 $10 **{p["claimed"]:,}**{delta(d, before, "pool", "claimed")}（共 {p["size"]:,}，剩余 {p["left"]:,}）'
+        f'· 近 1 小时 {p["last_hour"]:,} · 近 24 小时 {p["last_day"]:,}',
+        f'- 领取后用过 Studio **{c["any_run"]:,}**（{pct(c["any_run"], c["total"])}）'
+        f'→ 跑过 HappyWan **{c["happywan_run"]:,}**（{pct(c["happywan_run"], c["total"])}）'
+        f'→ 提交作品 **{c["entered"]:,}**（{pct(c["entered"], c["total"])}）',
+        '**作品与生成**',
+        f'- 作品 已通过 **{e["approved"]["n"]:,}**{delta(d, before, "entries", "approved", "n")}（{e["approved"]["users"]:,} 人）'
+        f'· 待审核 {e["pending"]["n"]:,} · 已驳回 {e["rejected"]["n"]:,}',
+        f'- Studio HappyWan 成功 **{s["succeeded"]["n"]:,}**{delta(d, before, "studio_happywan", "succeeded", "n")}'
+        f' · 失败 {s["failed"]["n"]:,} · 进行中 {s["running"]["n"]:,}（失败率 {pct(s["failed"]["n"], runs)}）',
+    ]
+    if busy:
+        lines.append(f'近 24 小时领取超过 {warn}/小时：' + '，'.join(busy) + '（图中黄色柱）')
+    return '\n'.join(lines)
+
+
+def chart(data, now, warn):
+    """A Feishu card chart element (VChart spec): claims per hour, bars above `warn` in orange."""
+    values = [{'hour': f'{slot.astimezone(TZ):%H}', 'n': n, 'level': f'超过 {warn}' if n > warn else '正常'} for slot, n in hours(data, now)]
+    first = hours(data, now)[0][0].astimezone(TZ)
+    return {'tag': 'chart', 'aspect_ratio': '2:1', 'chart_spec': {
+        'type': 'bar', 'data': [{'id': 'claims', 'values': values}],
+        'xField': 'hour', 'yField': 'n', 'seriesField': 'level',
+        'color': {'type': 'ordinal', 'domain': ['正常', f'超过 {warn}'], 'range': [GREEN, ORANGE]},
+        'title': {'text': f'每小时领取（近 24 小时，{first:%m-%d %H}:00 起）'},
+        'label': {'visible': True, 'style': {'fontSize': 9}},
+        'legends': {'visible': True, 'orient': 'top', 'position': 'end'},
+        'markLine': [{'y': warn, 'label': {'text': f'警戒线 {warn}', 'position': 'end'}, 'line': {'style': {'stroke': '#e07b20', 'lineDash': [4, 4]}}}],
+    }}
+
+
+def card(title, data, before, now, warn):
+    return {'msg_type': 'interactive', 'card': {
+        'schema': '2.0',
+        'header': {'template': 'green', 'title': {'tag': 'plain_text', 'content': f'{title} 活动情况 {now.astimezone(TZ):%m-%d %H:%M}'}},
+        'body': {'elements': [{'tag': 'markdown', 'content': report(data, before, now, warn)}, chart(data, now, warn)]},
+    }}
+
+
+def post(webhook, message):
+    request = urllib.request.Request(webhook, data=json.dumps(message).encode(), headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        body = json.load(response)
+    if body.get('code', body.get('StatusCode')) != 0:
+        raise RuntimeError(f'webhook answered code {body.get("code")}: {str(body.get("msg", ""))[:300]}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--contest', required=True)
+    parser.add_argument('--title', help='name shown in the card; defaults to the contest id')
+    parser.add_argument('--env-file', required=True, help='dsh-oncall environment file with LAB_MONITOR_TOKEN')
+    parser.add_argument('--webhook-file', help='file with CONTEST_WEBHOOK, a Feishu custom-bot webhook URL')
+    parser.add_argument('--state', type=Path, help='keeps the last posted snapshot here, for the changes since then')
+    parser.add_argument('--warn', type=int, default=120, help='claims per hour above which a bar is orange')
+    parser.add_argument('--dry-run', action='store_true', help='print the card JSON, post nothing')
+    parser.add_argument('--api', default=API, help=argparse.SUPPRESS)
+    parser.add_argument('--now', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    try:
+        if not re.fullmatch(r'[a-z0-9-]+', args.contest):
+            raise Invalid('--contest must be a contest id such as happywan-video')
+        secret = setting(args.env_file, 'LAB_MONITOR_TOKEN')
+        webhook = None
+        if not args.dry_run:
+            if not args.webhook_file:
+                raise Invalid('--webhook-file is required unless --dry-run')
+            webhook = setting(args.webhook_file, 'CONTEST_WEBHOOK')
+            if not WEBHOOK.fullmatch(webhook):
+                raise Invalid('CONTEST_WEBHOOK must be a https://open.feishu.cn/open-apis/bot/v2/hook/... URL')
+    except (Invalid, OSError) as error:
+        print(f'oncall-contest-digest: {error}', file=sys.stderr)
+        return 2
+    try:
+        data = fetch(args.api, args.contest, secret)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f'oncall-contest-digest: {error}', file=sys.stderr)
+        return 1
+    now = datetime.datetime.fromisoformat(args.now) if args.now else datetime.datetime.now(datetime.timezone.utc)
+    before = None
+    if args.state and args.state.exists():
+        try:
+            before = json.loads(args.state.read_text())
+        except ValueError:
+            before = None
+    message = card(args.title or args.contest, data, before, now, args.warn)
+    if args.dry_run:
+        print(json.dumps(message, ensure_ascii=False, indent=1))
+        return 0
+    try:
+        post(webhook, message)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f'oncall-contest-digest: {error}', file=sys.stderr)
+        return 1
+    if args.state:
+        keep = {key: data[key] for key in ('generated_at', 'followers', 'x_bound', 'pool', 'claimers', 'entries', 'studio_happywan')}
+        args.state.parent.mkdir(parents=True, exist_ok=True)
+        args.state.write_text(json.dumps(keep))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
