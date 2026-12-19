@@ -112,7 +112,22 @@ export class Commands {
     const bot = this.deployment.feishu
     if (!bot) throw new Error('The Feishu Source has no working bot CLI')
     if (this.feishuQuotaPaused) throw new CliError('Feishu monthly API quota exhausted (99991403)', 99991403)
-    try { return await this.invokeLark<T>(bot.cli, args, cwd) }
+    if (bot.quotaUntil && Date.now() < bot.quotaUntil) {
+      this.quota.until = bot.quotaUntil
+      throw new CliError('Feishu monthly API quota exhausted (99991403)', 99991403)
+    }
+    try {
+      if (bot.quotaUntil) {
+        const raw = await this.run(bot.cli, ['api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot', '--format', 'ndjson'])
+        const result = JSON.parse(raw.split('\n')[0] ?? '') as { code?: number; bot?: { open_id?: string; app_name?: string } }
+        if (result.code === 99991403) throw new CliError('quota', result.code)
+        const id = z.string().regex(/^ou_[A-Za-z0-9]+$/).parse(result.bot?.open_id)
+        bot.botId = id
+        bot.name = result.bot?.app_name ?? ''
+        delete bot.quotaUntil
+      }
+      return await this.invokeLark<T>(bot.cli, args, cwd)
+    }
     catch (error) {
       if (error instanceof CliError && (error.code === 99991403 || /\b99991403\b/.test(error.message))) {
         this.quota.until = Date.now() + 30 * 60_000

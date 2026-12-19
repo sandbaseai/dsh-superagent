@@ -58,7 +58,7 @@ export interface Deployment extends Machine {
   github?: { cli: string; login: string; noreply: string }
   feishu?: FeishuBot
 }
-export interface FeishuBot { cli: string; appId: string; brand: 'feishu' | 'lark'; botId: string; name: string }
+export interface FeishuBot { cli: string; appId: string; brand: 'feishu' | 'lark'; botId: string; name: string; quotaUntil?: number }
 
 /** Resolve a command name or absolute path to an executable file, ignoring the worker shim directory. */
 export function executable(name: string, path: string, exclude?: string): string {
@@ -132,7 +132,16 @@ export async function resolveFeishuBot(machine: Machine, feishu: unknown, probe:
   const mode = /strict-mode:\s*(\w+)/.exec(await run('config', 'strict-mode'))?.[1]
   if (mode !== 'bot') fail(new SetupError('feishuUserIdentity', { mode: mode ?? 'unknown' }))
   // `--format json` unwraps only `data`, whereas this endpoint returns the payload under `bot`.
-  const info = parsed(BotInfo, (await run('api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot', '--format', 'ndjson')).split('\n')[0] ?? '')
+  // Only the optional open ID lookup may degrade, after local bot-only checks succeeded.
+  const raw = await run('api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot', '--format', 'ndjson').catch((error: unknown) => {
+    if (/\b99991403\b/.test(reason(error))) return '{"code":99991403}'
+    throw error
+  })
+  const line = raw.split('\n')[0] ?? ''
+  if (parsed(z.object({ code: z.literal(99991403) }), line)) {
+    return { cli, appId: status.appId, brand: status.brand, botId: status.appId, name: '', quotaUntil: Date.now() + 30 * 60_000 }
+  }
+  const info = parsed(BotInfo, line)
   if (!info) return fail(new SetupError('feishuNoBot'))
   return { cli, appId: status.appId, brand: status.brand, botId: info.bot.open_id, name: info.bot.app_name }
 }
