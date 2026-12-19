@@ -237,12 +237,7 @@ export class Runtime extends Service implements SourceHost {
       return
     }
     this.sessions.install()
-    // A failed identity probe on an older host can overwrite the original quota error on retries.
-    if (this.setup.deployment.feishu?.quotaUntil) {
-      this.store.db.prepare(`UPDATE effect SET error = error || ' — monthly quota (99991403)'
-        WHERE kind = 'reply' AND error = 'Error: The Feishu Source has no working bot CLI'
-        AND EXISTS (SELECT 1 FROM outbox WHERE id = effect.key AND json_extract(value, '$.channel.source') = 'feishu')`).run()
-    }
+    if (this.setup.deployment.feishu?.quotaUntil) this.effects.holdUnavailableFeishuReplies()
     this.executor.install()
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })

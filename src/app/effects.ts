@@ -83,6 +83,13 @@ export class Effects {
     this.store.db.prepare('DELETE FROM effect WHERE kind = ? AND key = ?').run(kind, key)
     this.store.afterCommit(() => { this.report(kind) })
   }
+  /** A prior restart can replace the quota error with a missing CLI diagnostic. Refresh the already registered handler before startup health checks. */
+  holdUnavailableFeishuReplies(): void {
+    this.store.db.prepare(`UPDATE effect SET error = error || ' — monthly quota (99991403)'
+        WHERE kind = 'reply' AND error = 'Error: The Feishu Source has no working bot CLI'
+        AND EXISTS (SELECT 1 FROM outbox WHERE id = effect.key AND json_extract(value, '$.channel.source') = 'feishu')`).run()
+    this.report('reply')
+  }
   start(): void { this.started = true; this.kick() }
   kick(): void {
     if (this.scheduled) return
