@@ -213,3 +213,22 @@ it('stops a running command when the signal of its work aborts, or the lifetime,
   await expect(other).rejects.toThrow()
   expect(Date.now() - started).toBeLessThan(4000)
 })
+
+it('shares the monthly quota pause with signal-scoped clients and retries after thirty minutes', async () => {
+  const commands = new Commands(() => deployment, {}, new AbortController().signal)
+  const child = commands.withSignal(new AbortController().signal)
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100)
+  try {
+    const run = vi.spyOn(commands, 'run').mockRejectedValueOnce(new CliError('quota exceeded', 99991403))
+    const next = vi.spyOn(child, 'run').mockResolvedValue('{"ok":true,"data":42}')
+    await expect(commands.lark([])).rejects.toMatchObject({ code: 99991403 })
+    await expect(child.lark([])).rejects.toMatchObject({ code: 99991403 })
+    expect(run).toHaveBeenCalledOnce()
+    expect(next).not.toHaveBeenCalled()
+    clock.mockReturnValue(100 + 30 * 60_000)
+    await expect(child.lark([])).resolves.toBe(42)
+    next.mockRejectedValueOnce(new CliError('unrelated', 429))
+    await expect(child.lark([])).rejects.toMatchObject({ code: 429 })
+    expect(commands.feishuQuotaPaused).toBe(false)
+  } finally { clock.mockRestore() }
+})

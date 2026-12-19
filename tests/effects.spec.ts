@@ -205,3 +205,22 @@ it('refuses a second handler for a kind', () => {
   effects.handle('relay', async () => {})
   expect(() => effects.handle('relay', async () => {})).toThrow('The relay effects already have a handler')
 })
+
+it('holds quota failures across restarts without starving newer deliveries or unrelated channels', async () => {
+  const add = (id: string, source = 'feishu') => {
+    store.receipts.add({ id, channel: { source, thread: source + ':fixture', address: { chatId: 'test', messageId: 'source' } }, kind: 'reply', text: 'fixture', ticketId: 't' })
+    effects.enqueue('reply', id, {})
+  }
+  for (let i = 0; i < 20; i++) add('held' + i)
+  add('other', 'github')
+  store.db.prepare("UPDATE effect SET attempts=1, error='quota (99991403)'").run()
+  add('fresh')
+  const run = vi.fn(async () => {})
+  effects.handle('reply', run)
+  await effects.idle()
+  expect(run.mock.calls).toEqual([[{}, 'other'], [{}, 'fresh']])
+  expect(effects.pending('reply', 'held0')).toBe(true)
+  expect(store.receipts.get('held0')?.status).toBe('pending')
+  expect(health.reply).toMatchObject({ state: 'paused' })
+  expect(store.receipts.behind('fresh', 3)).toBe(false)
+})
