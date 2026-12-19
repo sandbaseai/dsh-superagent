@@ -503,3 +503,9 @@ A later trial assignment can point to the immediately preceding report on the sa
 Run `python3 -I scripts/oncall-rounds DATABASE SESSIONS --review-window 262144` on the operator host. Substitute the actual window for a homogeneous model cohort. For mixed models the window is a scenario. The review ranks compaction failures first and then total recorded tokens. It selects two or more threshold crossings, repeat commands, missing usage, prior evidence or unresolved checks. Positions refer to this snapshot only. Counts for prior reports describe review opportunities, not confirmed reuse. Inspect repeated reads for a fixed time range before proposing reuse.
 
 Review the original and candidate on the same frozen inputs. Compare input per completed assignment, summary overhead, failed compactions, supported conclusions and missed follow-ups. Keep changes under review if evidence or outcome quality declines or total cost is unknown. The command changes no rules, memories or tickets. High-input tokens measure exposure and cannot be interpreted as savings.
+
+### Feishu monthly API quota
+
+The live event consumer remains active. The host refreshes chat labels every 30 minutes, scans up to four topics per chat history round every two minutes and rotates two subscribed threads each minute. Pagination, initial thread reads, manual requests and separate CLI processes can add calls. Recovery of quiet threads can take hours.
+
+On Feishu error `99991403` the host pauses bot API calls for 30 minutes. The next request can test recovery. Restarting clears that in-memory timer. Reply effects refused by the monthly limit remain pending for operator review across restarts. They do not block unrelated or newer replies. Review the original conversation and delivery status before any manual follow-up. Restoring quota alone does not release these held messages. Rolling back to a version without this filter resumes automatic retries.

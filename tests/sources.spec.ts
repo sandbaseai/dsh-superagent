@@ -367,15 +367,15 @@ describe('feishu source', () => {
       return { has_more: false, items: [] }
     })
     await expect(backfillChat(h, 'oc_team', false, iso(0), iso(60), signal)).rejects.toThrow('timeout')
-    expect(reads).toHaveLength(33)
+    expect(reads).toHaveLength(5)
     expect(h.store.get(KV.feishu.history('oc_team'))).toBe(iso(0))
-    expect(h.store.get(KV.feishu.sync('oc_team'))).toMatchObject({ through: iso(60), retries: 1, pending: 2711 })
+    expect(h.store.get(KV.feishu.sync('oc_team'))).toMatchObject({ through: iso(60), retries: 1, pending: 2739 })
     await backfillChat(h, 'oc_empty', false, iso(0), iso(60), signal)
     expect(h.store.get(KV.feishu.history('oc_empty'))).toBe(iso(50))
     await backfillChat(h, 'oc_team', false, iso(0), iso(61), signal)
-    expect(reads[34]).toEqual(['oc_team', Date.parse(iso(50))])
-    expect(reads[35]).toEqual(['omt_32', Date.parse(iso(0))])
-    expect(reads[36]).toEqual(['omt_0', Date.parse(iso(0))])
+    expect(reads[6]).toEqual(['oc_team', Date.parse(iso(50))])
+    expect(reads[7]).toEqual(['omt_4', Date.parse(iso(0))])
+    expect(reads[8]).toEqual(['omt_0', Date.parse(iso(0))])
     expect(h.store.get(KV.feishu.sync('oc_team'))?.retries).toBe(0)
     h.store.close()
   })
@@ -398,11 +398,13 @@ describe('feishu source', () => {
     for (round = 0; round < 30; round++) {
       scans.length = 0
       const since = new Date(start + round * day - 60_000).toISOString()
-      await backfillChat(h, 'oc_team', false, since, new Date(start + round * day + 60_000).toISOString(), new AbortController().signal)
+      for (let pass = 0; pass < 6; pass++) {
+        await backfillChat(h, 'oc_team', false, since, new Date(start + round * day + 60_000 + pass * 120_000).toISOString(), new AbortController().signal)
+      }
       if (round === 0) expect(scans).toContain('omt_old')
     }
     // The chat, and the topics with a message in the last 14 days.
-    expect(scans).toHaveLength(1 + 14)
+    expect(new Set(scans).size).toBe(1 + 14)
     expect(Object.keys(h.store.get<Record<string, string>>('feishu-history-threads:oc_team')!)).toHaveLength(14)
     expect(h.store.get<Record<string, string>>('feishu-history-threads:oc_team')!.omt_29).toBe(new Date(start + 29 * day).toISOString())
     h.store.close()
@@ -1590,4 +1592,24 @@ describe('observing the GitHub repository', () => {
     expect(h.receive.mock.calls[0]![0].text).toContain('Read github/commits/bbb2222/checks for every check.')
     h.store.close()
   })
+})
+
+it('rotates Feishu subscriptions in pairs without sweeping every historical thread', async () => {
+  const h = host()
+  for (const id of ['a', 'b', 'c', 'd']) {
+    const messageId = 'om_' + id
+    const source = feishuTrigger({ message_id: messageId, chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER,
+      sender_type: 'user', content: 'test', create_time: '1' }, 'ou_bot', 'cli_bot')!
+    h.store.triggers.save(source)
+    subscribed(h, source.threads[0]!, { chatId: 'oc_1', messageId, sourceTriggerId: source.id })
+    h.store.threads.save({ ...h.store.threads.get('feishu:oc_1:' + messageId)!, lastAt: new Date().toISOString() })
+  }
+  const lark = vi.spyOn(h.commands, 'lark').mockRejectedValue(new Error('fixture'))
+  await pollFeishuThreads(h)
+  expect(lark).toHaveBeenCalledTimes(2)
+  expect(h.store.get(KV.feishu.pollCursor)).toBe('feishu:oc_1:om_b')
+  await pollFeishuThreads(h)
+  expect(lark).toHaveBeenCalledTimes(4)
+  expect(h.store.get(KV.feishu.pollCursor)).toBe('feishu:oc_1:om_d')
+  h.store.close()
 })

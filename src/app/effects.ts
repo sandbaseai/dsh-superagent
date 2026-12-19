@@ -44,6 +44,9 @@ type Task = { kind: EffectKind; key: string; done: Promise<void> }
  * Coordinates per-kind handlers, concurrency limits, exponential backoff, and health reporting for MasterAssessor, DshExecutor, Sessions, and Outbox.
  */
 export class Effects {
+  // Keep quota-refused messages pending for explicit review. Exclude before LIMIT so new replies still run.
+  private static readonly held = `(error LIKE '%(99991403)' AND kind = 'reply' AND EXISTS
+    (SELECT 1 FROM outbox WHERE id = effect.key AND json_extract(value, '$.channel.source') = 'feishu'))`
   private readonly handlers = new Map<EffectKind, Handler<never>>()
   private readonly health = new Map<EffectKind, HealthEntry>()
   private readonly tasks = new Set<Task>()
@@ -108,7 +111,8 @@ export class Effects {
         // Ordered kinds block behind their oldest row even when it is not yet due; limit() is queried only after ready rows exist.
         const rows = (handler.ordered
           ? this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? ORDER BY seq LIMIT 1').all(kind)
-          : this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? AND due <= ? ORDER BY seq LIMIT ?')
+          : this.store.db.prepare(`SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? AND due <= ?
+              ${kind === 'reply' ? 'AND NOT ' + Effects.held : ''} ORDER BY seq LIMIT ?`)
             .all(kind, this.now(), 16 + running.size)) as unknown as Row[]
         const ready = handler.ordered && running.size ? [] : rows.filter(row => row.due <= this.now() && !running.has(row.key))
         let room = ready.length ? handler.limit() - running.size : 0
@@ -150,10 +154,16 @@ export class Effects {
   }
   private report(kind: EffectKind): void {
     const row = this.store.db.prepare(`SELECT COUNT(*) AS waiting, MIN(since) AS since, MAX(attempts) AS attempts,
+      SUM(CASE WHEN ${Effects.held} THEN 1 ELSE 0 END) AS held,
+      MAX(CASE WHEN NOT ${Effects.held} THEN attempts ELSE 0 END) AS activeAttempts,
       (SELECT error FROM effect WHERE kind = ? AND attempts > 0 ORDER BY seq DESC LIMIT 1) AS error FROM effect WHERE kind = ?`).get(kind, kind)
     const waiting = Number(row?.waiting ?? 0)
     const failing = Number(row?.attempts ?? 0) >= FAILURES_BEFORE_ERROR && !this.handlers.get(kind)?.quiet
     const detail = waiting ? `${waiting} waiting since ${String(row?.since)}` : 'Nothing waiting'
+    if (Number(row?.held) && Number(row?.activeAttempts) < FAILURES_BEFORE_ERROR) {
+      this.health.get(kind)?.set({ state: 'paused', detail: `${row?.held} Feishu replies held for review after monthly quota exhaustion (99991403)` })
+      return
+    }
     this.health.get(kind)?.set(failing
       ? { state: 'error', detail: `${detail}; the last failure: ${String(row?.error)}`, at: new Date(this.now()).toISOString() }
       : { state: 'ready', detail, at: new Date(this.now()).toISOString() })

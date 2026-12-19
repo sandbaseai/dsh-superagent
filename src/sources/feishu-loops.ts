@@ -150,7 +150,7 @@ export async function refreshChatNames(ctx: SourceContext, signal?: AbortSignal)
   ctx.state.set(KV.sources.labels(SOURCE), names)
   return names
 }
-/** Rereads the chat list every minute independently of history backfill (whose rounds can take much longer), so newly joined chats appear within a minute. */
+/** Refresh display names twice an hour, independently of message delivery. */
 async function chatNamesLoop(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   await ctx.ready
   if (!available(ctx)) return
@@ -159,7 +159,7 @@ async function chatNamesLoop(ctx: SourceContext, signal: AbortSignal): Promise<v
       try { await refreshChatNames(ctx, signal) }
       catch { /* Names are a display aid; the stored list stays until a later read succeeds. */ }
     }
-    await delay(60_000, undefined, { signal }).catch(() => {})
+    await delay(30 * 60_000, undefined, { signal }).catch(() => {})
   }
 }
 // A full sweep of subscribed threads can take much longer than a bounded chat recovery round.
@@ -167,7 +167,7 @@ async function subscriptionLoop(ctx: SourceContext, signal: AbortSignal, tally: 
   await ctx.ready
   if (!available(ctx)) return
   while (!signal.aborted) {
-    if (enabled(ctx)) await pollThreads(ctx, signal, tally)
+    if (enabled(ctx) && !ctx.commands.feishuQuotaPaused) await pollThreads(ctx, signal, tally)
     await delay(60_000, undefined, { signal }).catch(() => {})
   }
 }
@@ -189,7 +189,7 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal, tally: Tall
     const queue = Object.entries(chats)
     // Two bounded consumers let a quiet group advance even while another waits on the CLI.
     const recover = async () => {
-      while (queue.length && !signal.aborted) {
+      while (queue.length && !signal.aborted && !ctx.commands.feishuQuotaPaused) {
         const [chatId, direct] = queue.shift()!
         const started = new Date().toISOString()
         const cursorKey = KV.feishu.history(chatId)
@@ -205,14 +205,16 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal, tally: Tall
     await Promise.all([recover(), recover()])
     const skipped = tally.skipped ? `; ${tally.skipped} unreadable messages skipped` : ''
     if (!errors.length) tally.skipped = 0
-    if (!signal.aborted) ctx.report('history', errors.length
+    if (!signal.aborted && ctx.commands.feishuQuotaPaused) {
+      ctx.report('history', { state: 'paused', detail: 'Feishu monthly API quota exhausted (99991403). History cursors retained.' })
+    } else if (!signal.aborted) ctx.report('history', errors.length
       ? { state: 'error', detail: errors.join('\n') }
       : { state: 'ready', detail: `Configured groups and known direct chats recovered${skipped}`, at: new Date().toISOString() })
-    await delay(60_000, undefined, { signal }).catch(() => {})
+    await delay(120_000, undefined, { signal }).catch(() => {})
   }
 }
 // Keep the legacy cursor at the oldest covered window for safe rollback.
-const TOPIC_BATCH = 32
+const TOPIC_BATCH = 4
 export async function backfillChat(ctx: SourceContext, chatId: string, direct: boolean, since: string, until: string,
   signal: AbortSignal, tally: Tally = { skipped: 0 }): Promise<void> {
   const commands = ctx.commands.withSignal(signal)
@@ -304,7 +306,7 @@ export async function backfillChat(ctx: SourceContext, chatId: string, direct: b
       signal.throwIfAborted()
       progress[id] = { since: item.since, attempted: until, failed: true }
       firstError ??= error
-      if (/rate limit|429/i.test(String(error))) break
+      if (ctx.commands.feishuQuotaPaused || /rate limit|429/i.test(String(error))) break
     }
   }
   signal.throwIfAborted()
@@ -322,7 +324,15 @@ export function threadRef(ctx: SourceContext, thread: Thread): FeishuRef | undef
 }
 /** Polls subscribed Feishu threads within the polling horizon so replies missed by the live stream become triggers. */
 export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, tally?: Tally): Promise<void> {
-  await pollEach(ctx, SOURCE, () => !!signal?.aborted, thread => pollThread(ctx, thread, signal, tally))
+  // Rotate even across restarts. Never count synthetic alert threads against the budget.
+  const keys = ctx.threads.subscribed(SOURCE).filter(t => !isAlertThread(t.ref.id) && polled(ctx, t)).map(t => t.key).sort()
+  if (!keys.length || signal?.aborted || ctx.commands.feishuQuotaPaused) return
+  const cursor = ctx.state.get(KV.feishu.pollCursor) ?? ''
+  const first = Math.max(0, keys.findIndex(key => key > cursor))
+  const batch = new Set([keys[first], keys[(first + 1) % keys.length]])
+  await pollEach(ctx, SOURCE, () => !!signal?.aborted || ctx.commands.feishuQuotaPaused,
+    thread => pollThread(ctx, thread, signal, tally), thread => !batch.has(thread.key))
+  if (!signal?.aborted && !ctx.commands.feishuQuotaPaused) ctx.state.set(KV.feishu.pollCursor, keys[(first + 1) % keys.length]!)
 }
 async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSignal, tally?: Tally): Promise<void> {
   // An alert Thread groups notices from the chat history; it has no Feishu topic of its own to read.

@@ -59,7 +59,7 @@ export const KV = {
    * Feishu Source: known chats (`true` for direct messages); per-chat history cursor and active topics mapped from topic ID
    * to last-seen timestamp; and per-polled-thread seen message IDs and initialization flag.
    */
-  feishu: { chats: record<Record<string, boolean>>('feishu-chats'), history: family<string, [chat: string]>('feishu-history:'),
+  feishu: { pollCursor: record<string>('feishu-subscription-cursor'), chats: record<Record<string, boolean>>('feishu-chats'), history: family<string, [chat: string]>('feishu-history:'),
     sync: family<{ through?: string; failed: boolean; total: number; pending: number; retries: number; oldest?: string }>('feishu-sync:'),
     progress: family<Record<string, { since: string; attempted?: string; failed?: boolean }>>('feishu-progress:'),
     topics: family<Record<string, string>, [chat: string]>('feishu-history-threads:'),
