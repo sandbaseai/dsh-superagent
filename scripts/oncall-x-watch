@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Tell a Feishu group, through a custom-bot webhook, when every provider of the X data APIs the HappyWan checks use has
+failed for the last 5 minutes while people were checking, then at most once an hour while it lasts, and once when it is over.
+
+It reads the apiserver logs through `dsh-oncall cls` (counts of settled calls and of calls where every candidate failed) and
+keeps its state in --state. Meant to run every minute.
+
+  oncall-x-watch --webhook-file ~/.config/dsh-oncall/x-watch.env --state ~/state/x-watch.json [--dry-run]
+
+Exit 0 checked (and posted if needed), 1 the logs or the post failed, 2 a bad argument.
+"""
+
+import argparse
+import datetime
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import urllib.request
+from zoneinfo import ZoneInfo
+
+MODELS = ('twitter/web/user-profile', 'twitter/web/check-follow', 'twitter/web/user-followings', 'twitter/following',
+          'twitter/web/check-retweet', 'twitter/web/retweet-user-list', 'twitter/web/user-post-tweet')
+QUERY = ('(' + ' OR '.join(f'model:"{m}"' for m in MODELS) + ') AND (msg:"settle: settled" OR msg:"failover: all candidates exhausted")'
+         ' | select msg, count(*) as n group by msg limit 10')
+WEBHOOK = re.compile(r'https://open\.feishu\.cn/open-apis/bot/v2/hook/[A-Za-z0-9-]+')
+TZ = ZoneInfo('Asia/Shanghai')
+# Fewer failed checks than this in the window is too little to call X down.
+MIN_FAILURES = 3
+REMIND = datetime.timedelta(hours=1)
+
+
+class Invalid(Exception):
+    """A bad argument."""
+
+
+def setting(path, key):
+    for line in Path(path).expanduser().read_text(encoding='utf-8').splitlines():
+        name, _, value = line.strip().partition('=')
+        if name.strip() == key:
+            value = value.strip()
+            return value[1:-1] if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'' else value
+    raise Invalid(f'{path} does not set {key}')
+
+
+def counts(dsh_oncall, env):
+    result = subprocess.run([dsh_oncall, 'cls', '--env', env, '--purpose', 'refresh', '--from', '-5m', '--query', QUERY],
+                            capture_output=True, text=True, timeout=120)
+    if result.returncode != 0:
+        raise RuntimeError(f'dsh-oncall cls exited {result.returncode}: {(result.stderr or result.stdout).strip()[-300:]}')
+    body = json.loads(result.stdout)
+    if 'analysis' not in body:
+        raise RuntimeError(f'dsh-oncall cls answered no analysis: {str(body.get("error", body))[:300]}')
+    ok = failed = 0
+    for row in body['analysis'] or []:
+        if row.get('msg', '').startswith('settle'):
+            ok += int(row['n'])
+        elif 'exhausted' in row.get('msg', ''):
+            failed += int(row['n'])
+    return ok, failed
+
+
+def card(title, template, lines):
+    return {'msg_type': 'interactive', 'card': {'schema': '2.0',
+            'header': {'template': template, 'title': {'tag': 'plain_text', 'content': title}},
+            'body': {'elements': [{'tag': 'markdown', 'content': '\n'.join(lines)}]}}}
+
+
+def minutes(delta):
+    total = int(delta.total_seconds() // 60)
+    return f'{total // 60} 小时 {total % 60} 分钟' if total >= 60 else f'{total} 分钟'
+
+
+def decide(state, ok, failed, now):
+    """The new state and the card to post (or None)."""
+    down = ok == 0 and failed >= MIN_FAILURES
+    since = datetime.datetime.fromisoformat(state['since']) if state.get('since') else None
+    if down:
+        since = since or now - datetime.timedelta(minutes=5)
+        last = datetime.datetime.fromisoformat(state['alerted']) if state.get('alerted') else None
+        if last and now - last < REMIND:
+            return {**state, 'since': since.isoformat()}, None
+        title = 'X 核验仍不可用' if last else 'X 核验全部不可用'
+        message = card(title, 'red', [
+            f'从 **{since.astimezone(TZ):%H:%M}** 起（已 {minutes(now - since)}），HappyWan 用到的 X 接口所有数据商都失败。',
+            f'- 最近 5 分钟：成功 0 次，失败 {failed} 次',
+            '- 用户看到「X 暂时无法核验」，并被引导到 Discord #events',
+            '- 涉及：查资料、查关注（tikhub、anyapi）、查转发（tikhub、用户时间线）',
+        ])
+        return {'since': since.isoformat(), 'alerted': now.isoformat()}, message
+    if state.get('alerted') and ok > 0:
+        message = card('X 核验已恢复', 'green', [
+            f'**{now.astimezone(TZ):%H:%M}** 起 X 接口恢复，共持续 {minutes(now - since)}。',
+            f'- 最近 5 分钟：成功 {ok} 次，失败 {failed} 次',
+        ])
+        return {}, message
+    if state.get('alerted'):
+        return state, None
+    return {}, None
+
+
+def post(webhook, message):
+    request = urllib.request.Request(webhook, data=json.dumps(message).encode(), headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        body = json.load(response)
+    if body.get('code', body.get('StatusCode')) != 0:
+        raise RuntimeError(f'webhook answered code {body.get("code")}: {str(body.get("msg", ""))[:300]}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--webhook-file', help='file with X_WATCH_WEBHOOK, a Feishu custom-bot webhook URL')
+    parser.add_argument('--state', type=Path, required=True)
+    parser.add_argument('--env', default='prod-sg', help='dsh-oncall environment of the apiserver logs')
+    parser.add_argument('--dsh-oncall', default='dsh-oncall')
+    parser.add_argument('--dry-run', action='store_true', help='print the card that would be posted, change nothing')
+    parser.add_argument('--now', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    try:
+        webhook = None
+        if not args.dry_run:
+            if not args.webhook_file:
+                raise Invalid('--webhook-file is required unless --dry-run')
+            webhook = setting(args.webhook_file, 'X_WATCH_WEBHOOK')
+            if not WEBHOOK.fullmatch(webhook):
+                raise Invalid('X_WATCH_WEBHOOK must be a https://open.feishu.cn/open-apis/bot/v2/hook/... URL')
+    except (Invalid, OSError) as error:
+        print(f'oncall-x-watch: {error}', file=sys.stderr)
+        return 2
+    now = datetime.datetime.fromisoformat(args.now) if args.now else datetime.datetime.now(datetime.timezone.utc)
+    try:
+        ok, failed = counts(args.dsh_oncall, args.env)
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f'oncall-x-watch: {error}', file=sys.stderr)
+        return 1
+    try:
+        state = json.loads(args.state.read_text()) if args.state.exists() else {}
+    except ValueError:
+        state = {}
+    state, message = decide(state, ok, failed, now)
+    if args.dry_run:
+        print(json.dumps({'ok': ok, 'failed': failed, 'state': state, 'card': message}, ensure_ascii=False))
+        return 0
+    if message:
+        try:
+            post(webhook, message)
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f'oncall-x-watch: {error}', file=sys.stderr)
+            return 1
+    args.state.parent.mkdir(parents=True, exist_ok=True)
+    args.state.write_text(json.dumps(state))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
