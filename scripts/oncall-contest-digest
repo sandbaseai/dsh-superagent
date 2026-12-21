@@ -17,6 +17,7 @@ import datetime
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import urllib.request
 from zoneinfo import ZoneInfo
@@ -75,7 +76,25 @@ def delta(now, before, *path):
     return f'（{new - old:+,}）'
 
 
-def report(data, before, now, warn):
+def recharges(dsh_oncall, env, prefix, now):
+    """Payments of the orgs that redeemed a `prefix` coupon, made after their first redemption; times in the table are UTC."""
+    midnight = now.astimezone(TZ).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(datetime.timezone.utc)
+    today = f"'{midnight:%Y-%m-%d %H:%M:%S}'"
+    claims = f"SELECT org_id, MIN(redeemed_at) first FROM coupon_redemptions WHERE code LIKE '{prefix}%' GROUP BY org_id"
+    query = (f"SELECT (SELECT COUNT(*) FROM ({claims}) c) claimers, COUNT(DISTINCT t.org_id) orgs, COALESCE(SUM(t.amount), 0) amount, "
+             f"COUNT(DISTINCT CASE WHEN t.succeeded_at >= {today} THEN t.org_id END) today_orgs, "
+             f"COALESCE(SUM(CASE WHEN t.succeeded_at >= {today} THEN t.amount END), 0) today_amount "
+             f"FROM topup_records t JOIN ({claims}) w ON w.org_id = t.org_id "
+             "WHERE t.status = 'succeeded' AND t.payment_channel IN ('stripe', 'airwallex') AND t.succeeded_at >= w.first LIMIT 1")
+    result = subprocess.run([dsh_oncall, 'db', '--env', env, '--query', query], capture_output=True, text=True, timeout=120)
+    if result.returncode != 0:
+        raise RuntimeError(f'dsh-oncall db exited {result.returncode}: {(result.stderr or result.stdout).strip()[-300:]}')
+    body = json.loads(result.stdout)
+    row = dict(zip(body['columns'], body['rows'][0]))
+    return {key: (float(row[key]) if 'amount' in key else int(row[key])) for key in ('claimers', 'orgs', 'amount', 'today_orgs', 'today_amount')}
+
+
+def report(data, before, now, warn, paid=None):
     d, p, c, e, s = data, data['pool'], data['claimers'], data['entries'], data['studio_happywan']
     runs = s['succeeded']['n'] + s['failed']['n']
     since = '北京时间'
@@ -83,6 +102,12 @@ def report(data, before, now, warn):
         then = datetime.datetime.fromisoformat(before['generated_at'].replace('Z', '+00:00')).astimezone(TZ)
         since += f'，括号内为对比 {then:%H:%M} 的变化'
     busy = [f'{slot.astimezone(TZ):%H}点 {n}' for slot, n in hours(d, now) if n > warn]
+    recent = []
+    if before and before.get('generated_at') and isinstance(before.get('studio_happywan'), dict):
+        old = before['studio_happywan']
+        done = s['succeeded']['n'] - old['succeeded']['n'], s['failed']['n'] - old['failed']['n']
+        if min(done) >= 0:
+            recent = [f'- {then:%H:%M} 以来结束 {sum(done):,} 个：成功 **{done[0]:,}** · 失败 {done[1]:,}（成功率 {pct(done[0], sum(done))}）']
     lines = [
         f'<font color="grey">{since}</font>',
         '**漏斗**',
@@ -96,8 +121,14 @@ def report(data, before, now, warn):
         f'- 作品 已通过 **{e["approved"]["n"]:,}**{delta(d, before, "entries", "approved", "n")}（{e["approved"]["users"]:,} 人）'
         f'· 待审核 {e["pending"]["n"]:,} · 已驳回 {e["rejected"]["n"]:,}',
         f'- Studio HappyWan 成功 **{s["succeeded"]["n"]:,}**{delta(d, before, "studio_happywan", "succeeded", "n")}'
-        f' · 失败 {s["failed"]["n"]:,} · 进行中 {s["running"]["n"]:,}（失败率 {pct(s["failed"]["n"], runs)}）',
+        f' · 失败 {s["failed"]["n"]:,} · 进行中 {s["running"]["n"]:,}（累计失败率 {pct(s["failed"]["n"], runs)}）',
+        *recent,
     ]
+    if paid is not None:
+        lines += ['**领券用户充值**（领券后经 Stripe / Airwallex 成功付款）',
+                  f'- 今日 **{paid["today_orgs"]:,}** 人 · **${paid["today_amount"]:,.2f}**'
+                  f' · 累计 {paid["orgs"]:,} 人 · ${paid["amount"]:,.2f}（领券 {paid["claimers"]:,} 人，付费率 {paid["orgs"] / max(paid["claimers"], 1):.1%}）'
+                  if paid else '- 读取失败，见服务器日志']
     if busy:
         lines.append(f'近 24 小时领取超过 {warn}/小时：' + '，'.join(busy) + '（图中黄色柱）')
     return '\n'.join(lines)
@@ -118,11 +149,11 @@ def chart(data, now, warn):
     }}
 
 
-def card(title, data, before, now, warn):
+def card(title, data, before, now, warn, paid=None):
     return {'msg_type': 'interactive', 'card': {
         'schema': '2.0',
         'header': {'template': 'green', 'title': {'tag': 'plain_text', 'content': f'{title} 活动情况 {now.astimezone(TZ):%m-%d %H:%M}'}},
-        'body': {'elements': [{'tag': 'markdown', 'content': report(data, before, now, warn)}, chart(data, now, warn)]},
+        'body': {'elements': [{'tag': 'markdown', 'content': report(data, before, now, warn, paid)}, chart(data, now, warn)]},
     }}
 
 
@@ -143,12 +174,17 @@ def main():
     parser.add_argument('--state', type=Path, help='keeps the last posted snapshot here, for the changes since then')
     parser.add_argument('--warn', type=int, default=120, help='claims per hour above which a bar is orange')
     parser.add_argument('--dry-run', action='store_true', help='print the card JSON, post nothing')
+    parser.add_argument('--coupon-prefix', help='add the recharges of the orgs that redeemed coupons with this prefix, such as WAN-')
+    parser.add_argument('--db-env', default='prod-sg', help='dsh-oncall environment of the read-only database')
+    parser.add_argument('--dsh-oncall', default='dsh-oncall')
     parser.add_argument('--api', default=API, help=argparse.SUPPRESS)
     parser.add_argument('--now', help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
         if not re.fullmatch(r'[a-z0-9-]+', args.contest):
             raise Invalid('--contest must be a contest id such as happywan-video')
+        if args.coupon_prefix is not None and not re.fullmatch(r'[A-Z0-9][A-Z0-9-]{0,15}', args.coupon_prefix):
+            raise Invalid('--coupon-prefix must be capital letters, digits and dashes, such as WAN-')
         secret = setting(args.env_file, 'LAB_MONITOR_TOKEN')
         webhook = None
         if not args.dry_run:
@@ -172,7 +208,14 @@ def main():
             before = json.loads(args.state.read_text())
         except ValueError:
             before = None
-    message = card(args.title or args.contest, data, before, now, args.warn)
+    paid = None
+    if args.coupon_prefix:
+        try:
+            paid = recharges(args.dsh_oncall, args.db_env, args.coupon_prefix, now)
+        except (OSError, ValueError, KeyError, IndexError, RuntimeError, subprocess.TimeoutExpired) as error:
+            print(f'oncall-contest-digest: recharges: {error}', file=sys.stderr)
+            paid = {}
+    message = card(args.title or args.contest, data, before, now, args.warn, paid)
     if args.dry_run:
         print(json.dumps(message, ensure_ascii=False, indent=1))
         return 0
