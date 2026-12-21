@@ -65,7 +65,7 @@ print(json.dumps({'columns': ['claimers', 'orgs', 'amount', 'today_orgs', 'today
     return { text: (JSON.parse(result.stdout) as Card).card.body.elements[0].content, stderr: result.stderr }
   }
   expect((await content()).text).toContain('- 今日 **3** 人 · **$30.00** · 累计 13 人 · $180.75（领券 5,881 人，付费率 0.2%）')
-  const [args] = readFileSync(join(root, 'db.log'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as string[])
+  const args = JSON.parse(readFileSync(join(root, 'db.log'), 'utf8').trim().split('\n')[0] ?? '[]') as string[]
   expect(args.slice(0, 3)).toEqual(['db', '--env', 'prod-sg'])
   expect(args[4]).toContain("code LIKE 'WAN-%'")
   expect(args[4]).toContain("t.succeeded_at >= '2026-12-18 16:00:00'")
